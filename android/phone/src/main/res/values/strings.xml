@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BBQ Thermometer</string>
+    <style name="Theme.BBQ" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0f1013</item>
+        <item name="android:statusBarColor">#0f1013</item>
+        <item name="android:navigationBarColor">#0f1013</item>
+    </style>
+</resources>

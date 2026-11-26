@@ -1,0 +1,423 @@
+package no.bbqtherm.phone
+
+import java.util.Locale
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import no.bbqtherm.core.Calibration
+import no.bbqtherm.core.Status
+import no.bbqtherm.core.ThermRepository
+import no.bbqtherm.core.ThermState
+import no.bbqtherm.core.formatTemp
+import kotlin.math.roundToInt
+
+// Same palette as the Windows app (theme.py).
+object C {
+    val Bg = Color(0xFF0F1013)
+    val Card = Color(0xFF17191D)
+    val CardHi = Color(0xFF20232A)
+    val Border = Color(0xFF262A31)
+    val Fg = Color(0xFFF1F2F4)
+    val Muted = Color(0xFF8B909A)
+    val Faint = Color(0xFF5A5F69)
+    val Accent = Color(0xFFFF7A2F)
+    val Good = Color(0xFF3ECF8E)
+    val Warn = Color(0xFFF5A524)
+    val Alarm = Color(0xFFFF4D5E)
+    val Grid = Color(0xFF1F2227)
+}
+
+val PRESETS = listOf(
+    "Fish / salmon" to 52.0, "Beef rare" to 52.0, "Beef medium-rare" to 55.0, "Beef medium" to 60.0,
+    "Lamb" to 60.0, "Pork" to 63.0, "Chicken / turkey" to 74.0, "Pulled pork" to 93.0, "Brisket" to 95.0,
+)
+
+@Composable
+fun PhoneApp(
+    permissionsDenied: Boolean,
+    onStart: () -> Unit,
+    onStop: () -> Unit,
+    onOpenBluetoothSettings: () -> Unit,
+    onOpenAppSettings: () -> Unit,
+) {
+    val s by ThermRepository.state.collectAsStateWithLifecycle()
+    var showCal by remember { mutableStateOf(false) }
+    MaterialTheme(colorScheme = darkColorScheme(primary = C.Accent, background = C.Bg, surface = C.Card)) {
+        Column(
+            Modifier.fillMaxSize().background(C.Bg).safeDrawingPadding()
+                .verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Header(s)
+            when {
+                permissionsDenied -> Notice("Bluetooth permission is needed to hear the thermometer.",
+                    "Open settings", onOpenAppSettings)
+                s.error == "Bluetooth is off" -> Notice("Bluetooth is off.", "Bluetooth settings", onOpenBluetoothSettings)
+                s.error != null -> Notice(s.error!!, "Retry", onStart)
+            }
+            if (s.alarmActive) AlarmBanner(s)
+            Hero(s)
+            TargetCard(s)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Tile("Session max", formatTemp(s.calSessionMax), "Since power-on: ${formatTemp(s.deviceMax)}",
+                    highlight = beyond(s.deviceMax, s.calSessionMax, up = true), modifier = Modifier.weight(1f))
+                Tile("Session min", formatTemp(s.calSessionMin), "Since power-on: ${formatTemp(s.deviceMin)}",
+                    highlight = beyond(s.deviceMin, s.calSessionMin, up = false), modifier = Modifier.weight(1f))
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Tile("Rate", s.ratePerMin?.let { String.format(Locale.ROOT, "%+.1f°/min", Math.round(it * 10) / 10.0 + 0.0) } ?: "—", null,
+                    modifier = Modifier.weight(1f))
+                Tile("ETA", s.etaMinutes?.let { eta(it) } ?: if (s.target != null && (s.current ?: -999.0) >= s.target!!) "Done" else "—",
+                    null, modifier = Modifier.weight(1f))
+            }
+            GraphCard(s)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = { showCal = true }) { Text("Calibrate") }
+                OutlinedButton(onClick = ThermRepository::resetSession) { Text("Reset min/max") }
+                Spacer(Modifier.weight(1f))
+                if (s.running) TextButton(onClick = onStop) { Text("Stop", color = C.Muted) }
+                else Button(onClick = onStart) { Text("Start") }
+            }
+            Text(
+                if (s.calibration.isIdentity) "Not calibrated"
+                else String.format(Locale.ROOT, "Calibration: ×%.4f %+.2f°C", s.calibration.gain, s.calibration.offset),
+                color = C.Faint, fontSize = 12.sp,
+            )
+        }
+        if (showCal) CalibrationDialog(s) { showCal = false }
+    }
+}
+
+private fun beyond(dev: Double?, sess: Double?, up: Boolean) =
+    dev != null && sess != null && if (up) dev > sess + 0.2 else dev < sess - 0.2
+
+private fun eta(min: Double): String = if (min >= 60) "${(min / 60).toInt()} h ${(min % 60).roundToInt()} min"
+else "${min.roundToInt()} min"
+
+@Composable
+private fun Card(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    Box(
+        modifier.clip(RoundedCornerShape(14.dp)).background(C.Card)
+            .border(1.dp, C.Border, RoundedCornerShape(14.dp)).padding(16.dp)
+    ) { content() }
+}
+
+@Composable
+private fun Caps(text: String) =
+    Text(text.uppercase(), color = C.Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
+
+@Composable
+private fun Header(s: ThermState) {
+    val (label, color) = when (s.status) {
+        Status.LIVE -> "Live" to C.Good
+        Status.SEARCHING -> "Searching" to C.Warn
+        Status.NO_PROBE -> "No probe" to C.Warn
+        Status.STALE -> "Signal lost" to C.Alarm
+        Status.STOPPED -> "Stopped" to C.Faint
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("BBQ Thermometer", color = C.Fg, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+            Text(s.last?.address ?: "THERMSmart-Sensor", color = C.Faint, fontSize = 12.sp)
+        }
+        s.last?.let {
+            Text("${it.battery}%  ·  ${it.rssi} dBm", color = C.Muted, fontSize = 12.sp)
+            Spacer(Modifier.width(10.dp))
+        }
+        Row(
+            Modifier.clip(RoundedCornerShape(50)).background(C.CardHi).padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.size(8.dp).clip(CircleShape).background(color))
+            Spacer(Modifier.width(6.dp))
+            Text(label, color = C.Fg, fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
+private fun Notice(text: String, action: String, onAction: () -> Unit) = Card(Modifier.fillMaxWidth()) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(text, color = C.Warn, modifier = Modifier.weight(1f))
+        TextButton(onClick = onAction) { Text(action) }
+    }
+}
+
+@Composable
+private fun AlarmBanner(s: ThermState) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(C.Alarm).padding(16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("Target reached — ${formatTemp(s.current)}", color = Color.White, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.weight(1f))
+        Button(onClick = ThermRepository::silence,
+            colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = C.Alarm)) { Text("Silence") }
+    }
+}
+
+@Composable
+private fun Hero(s: ThermState) = Card(Modifier.fillMaxWidth()) {
+    Box(Modifier.fillMaxWidth().height(215.dp).padding(top = 4.dp), contentAlignment = Alignment.TopCenter) {
+        val cur = s.current
+        val t = s.target
+        val frac = if (cur != null && t != null && t > 0) (cur / t).coerceIn(0.0, 1.0).toFloat() else 0f
+        val ringColor = when {
+            s.alarmActive -> C.Alarm
+            cur != null && t != null && cur >= t - 5 -> C.Warn
+            else -> C.Accent
+        }
+        Canvas(Modifier.size(230.dp)) {
+            val w = 16.dp.toPx()
+            val inset = w / 2
+            val arcSize = Size(size.width - w, size.height - w)
+            drawArc(C.CardHi, 135f, 270f, false, Offset(inset, inset), arcSize, style = Stroke(w, cap = StrokeCap.Round))
+            if (frac > 0f) drawArc(ringColor, 135f, 270f * frac, false, Offset(inset, inset), arcSize,
+                style = Stroke(w, cap = StrokeCap.Round))
+        }
+        Column(Modifier.padding(top = 52.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                when (s.status) {
+                    Status.LIVE -> cur?.let { String.format(Locale.ROOT, "%.1f", it) } ?: "—"
+                    else -> "—"
+                },
+                color = C.Fg, fontSize = 60.sp, fontWeight = FontWeight.SemiBold,
+            )
+            Text("°C", color = C.Muted, fontSize = 18.sp)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                when (s.status) {
+                    Status.LIVE -> t?.let { "Target ${formatTemp(it)}" } ?: "No target set"
+                    Status.SEARCHING -> "Searching for thermometer…"
+                    Status.NO_PROBE -> "Plug in the probe"
+                    Status.STALE -> "Signal lost — move closer"
+                    Status.STOPPED -> "Monitoring stopped"
+                },
+                color = C.Muted, fontSize = 13.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TargetCard(s: ThermState) = Card(Modifier.fillMaxWidth()) {
+    var menu by remember { mutableStateOf(false) }
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Caps("Target")
+            Spacer(Modifier.weight(1f))
+            Text("Alarm", color = C.Muted, fontSize = 13.sp)
+            Spacer(Modifier.width(8.dp))
+            Switch(checked = s.alarmEnabled, onCheckedChange = ThermRepository::setAlarmEnabled,
+                colors = SwitchDefaults.colors(checkedTrackColor = C.Accent, checkedThumbColor = Color.White, uncheckedThumbColor = C.Muted, uncheckedTrackColor = C.CardHi, uncheckedBorderColor = C.Border))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            StepButton("−") { ThermRepository.setTarget(((s.target ?: 60.0) - 1).coerceAtLeast(0.0)) }
+            Text(s.target?.let { "${it.roundToInt()}°C" } ?: "Off", color = C.Fg, fontSize = 30.sp,
+                fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 16.dp))
+            StepButton("+") { ThermRepository.setTarget(((s.target ?: 60.0) + 1).coerceAtMost(300.0)) }
+            Spacer(Modifier.weight(1f))
+            Box {
+                OutlinedButton(onClick = { menu = true }) { Text("Presets") }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    PRESETS.forEach { (name, c) ->
+                        DropdownMenuItem(text = { Text("$name  ${c.roundToInt()}°C") },
+                            onClick = { ThermRepository.setTarget(c); menu = false })
+                    }
+                    DropdownMenuItem(text = { Text("Clear target") }, onClick = { ThermRepository.setTarget(null); menu = false })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StepButton(label: String, onClick: () -> Unit) {
+    Box(
+        Modifier.size(44.dp).clip(CircleShape).background(C.CardHi).clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) { Text(label, color = C.Fg, fontSize = 22.sp) }
+}
+
+@Composable
+private fun Tile(title: String, value: String, sub: String?, modifier: Modifier = Modifier, highlight: Boolean = false) =
+    Card(modifier) {
+        Column {
+            Caps(title)
+            Spacer(Modifier.height(4.dp))
+            Text(value, color = C.Fg, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+            if (sub != null) Text(sub, color = if (highlight) C.Accent else C.Muted, fontSize = 12.sp)
+        }
+    }
+
+@Composable
+private fun GraphCard(s: ThermState) = Card(Modifier.fillMaxWidth()) {
+    val ranges = listOf("15 min" to 15, "1 h" to 60, "All" to 0)
+    var range by remember { mutableStateOf(15) }
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Caps("History")
+            Spacer(Modifier.weight(1f))
+            ranges.forEach { (label, m) ->
+                Text(label, color = if (range == m) C.Fg else C.Muted, fontSize = 12.sp,
+                    modifier = Modifier.clip(RoundedCornerShape(6.dp))
+                        .background(if (range == m) C.CardHi else Color.Transparent)
+                        .clickable { range = m }.padding(horizontal = 10.dp, vertical = 4.dp))
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        val cal = s.calibration
+        val pts = s.history.filter { range == 0 || s.nowMillis - it.timeMillis <= range * 60_000L }
+            .map { it.timeMillis to (cal.gain * it.c + cal.offset) }
+        if (pts.size < 2) {
+            Box(Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) {
+                Text("Collecting data…", color = C.Faint)
+            }
+        } else {
+            val target = s.target
+            var lo = pts.minOf { it.second }
+            var hi = pts.maxOf { it.second }
+            if (target != null && target - hi < 15) hi = maxOf(hi, target)
+            if (hi - lo < 4) { lo -= 2; hi += 2 }
+            val t0 = if (range == 0) pts.first().first else s.nowMillis - range * 60_000L
+            val t1 = s.nowMillis
+            Row {
+                Column(Modifier.height(160.dp), verticalArrangement = Arrangement.SpaceBetween) {
+                    Text("${hi.roundToInt()}°", color = C.Faint, fontSize = 10.sp)
+                    Text("${lo.roundToInt()}°", color = C.Faint, fontSize = 10.sp)
+                }
+                Spacer(Modifier.width(6.dp))
+                Canvas(Modifier.fillMaxWidth().height(160.dp)) {
+                    fun x(t: Long) = ((t - t0).toFloat() / (t1 - t0).coerceAtLeast(1)) * size.width
+                    fun y(c: Double) = size.height - ((c - lo) / (hi - lo)).toFloat() * size.height
+                    for (i in 0..3) {
+                        val gy = size.height * i / 3f
+                        drawLine(C.Grid, Offset(0f, gy), Offset(size.width, gy), 1.dp.toPx())
+                    }
+                    if (target != null && target in lo..hi) drawLine(C.Accent.copy(alpha = 0.6f),
+                        Offset(0f, y(target)), Offset(size.width, y(target)), 1.5.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 10f)))
+                    val line = Path()
+                    pts.forEachIndexed { i, (t, c) -> if (i == 0) line.moveTo(x(t), y(c)) else line.lineTo(x(t), y(c)) }
+                    val area = Path().apply {
+                        addPath(line); lineTo(x(pts.last().first), size.height); lineTo(x(pts.first().first), size.height); close()
+                    }
+                    drawPath(area, C.Accent.copy(alpha = 0.12f))
+                    drawPath(line, C.Accent, style = Stroke(2.5.dp.toPx(), cap = StrokeCap.Round))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CalibrationDialog(s: ThermState, onDismiss: () -> Unit) {
+    val raw = s.last?.current
+    var ref by remember { mutableStateOf("") }
+    var gain by remember { mutableStateOf(String.format(Locale.ROOT, "%.5f", s.calibration.gain)) }
+    var offset by remember { mutableStateOf(String.format(Locale.ROOT, "%.2f", s.calibration.offset)) }
+    var msg by remember { mutableStateOf<String?>(null) }
+    fun num(t: String) = t.replace(',', '.').trim().toDoubleOrNull()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = C.Card,
+        title = { Text("Calibrate", color = C.Fg) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Probe reads ${formatTemp(raw)} uncalibrated, ${formatTemp(s.calibration.apply(raw))} calibrated.",
+                    color = C.Muted, fontSize = 13.sp)
+                Caps("Quick: match a reference thermometer")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(ref, { ref = it }, label = { Text("Reference °C") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f))
+                    Spacer(Modifier.width(8.dp))
+                    Button(onClick = {
+                        val r = num(ref)
+                        if (r == null || raw == null) msg = "Need a live probe reading and a reference value."
+                        else {
+                            val c = Calibration(s.calibration.gain, r - s.calibration.gain * raw)
+                            ThermRepository.setCalibration(c)
+                            offset = String.format(Locale.ROOT, "%.2f", c.offset); msg = "Offset set to ${offset}°C."
+                        }
+                    }) { Text("Apply") }
+                }
+                Caps("Manual")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(gain, { gain = it }, label = { Text("Gain") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f))
+                    OutlinedTextField(offset, { offset = it }, label = { Text("Offset °C") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f))
+                }
+                Text("Tip: the Windows app's two-point (ice + boiling) calibration gives a gain and offset you can copy here.",
+                    color = C.Faint, fontSize = 12.sp)
+                msg?.let { Text(it, color = C.Accent, fontSize = 13.sp) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val g = num(gain); val o = num(offset)
+                if (g == null || o == null || g !in 0.8..1.25) msg = "Gain must be 0.8–1.25 and both must be numbers."
+                else { ThermRepository.setCalibration(Calibration(g, o)); onDismiss() }
+            }) { Text("Save") }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = { ThermRepository.setCalibration(Calibration()); onDismiss() }) {
+                    Text("Reset", color = C.Muted)
+                }
+                TextButton(onClick = onDismiss) { Text("Close", color = C.Muted) }
+            }
+        },
+    )
+}

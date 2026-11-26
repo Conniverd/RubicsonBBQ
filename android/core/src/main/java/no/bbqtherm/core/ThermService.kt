@@ -1,0 +1,207 @@
+package no.bbqtherm.core
+
+import java.util.Locale
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.RingtoneManager
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+/**
+ * Foreground service: keeps scanning while the app is in the background, shows the live
+ * temperature in an ongoing notification and raises the target alarm.
+ *
+ * Each app declares its own subclass in its manifest (the watch adds an Ongoing Activity).
+ */
+abstract class ThermService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var scanner: ThermScanner
+    private val nm by lazy { getSystemService(NotificationManager::class.java) }
+
+    /** Watch uses a lower-power scan mode. */
+    protected open val lowPowerScan = false
+
+    /** Hook for the watch to attach an Ongoing Activity to the notification. */
+    protected open fun decorate(builder: NotificationCompat.Builder, state: ThermState) {}
+
+    private val btReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            when (i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)) {
+                BluetoothAdapter.STATE_ON -> startScan()
+                BluetoothAdapter.STATE_OFF -> {
+                    scanner.stop(); ThermRepository.setRunning(true, "Bluetooth is off")
+                }
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        ThermRepository.init(this)
+        createChannels()
+        scanner = ThermScanner(this, ThermRepository::onReading)
+        ContextCompat.registerReceiver(this, btReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf(); return START_NOT_STICKY
+            }
+            ACTION_SILENCE -> {
+                ThermRepository.silence(); return START_STICKY
+            }
+        }
+        val type = if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else 0
+        ServiceCompat.startForeground(this, LIVE_NOTIFICATION_ID, buildLive(ThermRepository.state.value), type)
+        if (!running) {
+            running = true
+            startScan()
+            scope.launch { while (isActive) { ThermRepository.tick(); delay(1000) } }
+            scope.launch {
+                // Update the ongoing notification only when what it shows changes.
+                ThermRepository.state.map { Triple(it.status, it.current, it.target) to it.last?.battery }
+                    .distinctUntilChanged()
+                    .collectLatest { nm.notify(LIVE_NOTIFICATION_ID, buildLive(ThermRepository.state.value)) }
+            }
+            scope.launch {
+                ThermRepository.state.map { it.alarmActive }.distinctUntilChanged().collectLatest { active ->
+                    // Re-post while active so phone and watch keep buzzing until silenced.
+                    while (active && isActive) {
+                        nm.notify(NOTIF_ALARM, buildAlarm(ThermRepository.state.value))
+                        delay(ALARM_REPEAT_MS)
+                    }
+                    if (!active) nm.cancel(NOTIF_ALARM)
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    private var running = false
+
+    private fun startScan() {
+        val err = scanner.start(lowPowerScan)
+        ThermRepository.setRunning(true, err)
+    }
+
+    override fun onDestroy() {
+        scanner.stop()
+        unregisterReceiver(btReceiver)
+        scope.cancel()
+        nm.cancel(NOTIF_ALARM)
+        ThermRepository.setRunning(false)
+        running = false
+        super.onDestroy()
+    }
+
+    private fun createChannels() {
+        nm.createNotificationChannel(
+            NotificationChannel(CH_LIVE, "Live temperature", NotificationManager.IMPORTANCE_LOW).apply {
+                setShowBadge(false)
+            })
+        nm.createNotificationChannel(
+            NotificationChannel(CH_ALARM, "Target reached", NotificationManager.IMPORTANCE_HIGH).apply {
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0, 600, 300, 600, 300, 600)
+                setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
+                    AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build())
+            })
+    }
+
+    protected fun openApp(): PendingIntent? = packageManager.getLaunchIntentForPackage(packageName)?.let {
+        PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+    }
+
+    private fun selfAction(action: String, code: Int) = PendingIntent.getService(
+        this, code, Intent(this, javaClass).setAction(action),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
+    protected fun statusText(s: ThermState): String = when (s.status) {
+        Status.LIVE -> buildString {
+            append(formatTemp(s.current))
+            s.target?.let { append("  →  ").append(formatTemp(it)) }
+        }
+        Status.SEARCHING -> s.error ?: "Searching for thermometer…"
+        Status.NO_PROBE -> "No probe plugged in"
+        Status.STALE -> "Signal lost"
+        Status.STOPPED -> "Stopped"
+    }
+
+    private fun buildLive(s: ThermState): Notification {
+        val detail = buildList {
+            s.etaMinutes?.let { add("ETA ${it.toInt()} min") }
+            s.ratePerMin?.let { add(String.format(Locale.ROOT, "%+.1f°/min", Math.round(it * 10) / 10.0 + 0.0)) }
+            s.last?.let { add("battery ${it.battery}%") }
+        }.joinToString(" · ")
+        val b = NotificationCompat.Builder(this, CH_LIVE)
+            .setSmallIcon(R.drawable.ic_stat_thermo)
+            .setContentTitle(statusText(s))
+            .setContentText(detail.ifEmpty { "BBQ Thermometer" })
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setContentIntent(openApp())
+            .addAction(0, "Stop", selfAction(ACTION_STOP, 1))
+        decorate(b, s)
+        return b.build()
+    }
+
+    private fun buildAlarm(s: ThermState): Notification =
+        NotificationCompat.Builder(this, CH_ALARM)
+            .setSmallIcon(R.drawable.ic_stat_thermo)
+            .setContentTitle("Target reached: ${formatTemp(s.current)}")
+            .setContentText("Target ${formatTemp(s.target)}")
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setContentIntent(openApp())
+            .setDeleteIntent(selfAction(ACTION_SILENCE, 2))
+            .addAction(0, "Silence", selfAction(ACTION_SILENCE, 3))
+            .setAutoCancel(true)
+            .build()
+
+    companion object {
+        const val ACTION_STOP = "no.bbqtherm.STOP"
+        const val ACTION_SILENCE = "no.bbqtherm.SILENCE"
+        private const val CH_LIVE = "live"
+        private const val CH_ALARM = "alarm"
+        const val LIVE_NOTIFICATION_ID = 1
+        private const val NOTIF_ALARM = 2
+        private const val ALARM_REPEAT_MS = 15_000L
+
+        fun start(context: Context, cls: Class<out ThermService>) =
+            ContextCompat.startForegroundService(context, Intent(context, cls))
+
+        fun stop(context: Context, cls: Class<out ThermService>) =
+            context.startService(Intent(context, cls).setAction(ACTION_STOP))
+    }
+}
