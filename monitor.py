@@ -62,6 +62,7 @@ class BleWorker(threading.Thread):
 
     RESTART_AFTER_S = 20
     RETRY_AFTER_ERROR_S = 3
+    STOP_TIMEOUT_S = 5
 
     def __init__(self, out: queue.Queue):
         super().__init__(daemon=True)
@@ -71,6 +72,7 @@ class BleWorker(threading.Thread):
         self._quit = False
         self._wake: asyncio.Event | None = None
         self._last_heard = time.monotonic()
+        self._readings = 0
 
     def run(self) -> None:
         self.loop = asyncio.new_event_loop()
@@ -80,6 +82,7 @@ class BleWorker(threading.Thread):
 
     def _on_reading(self, r) -> None:
         self._last_heard = time.monotonic()
+        self._readings += 1
         self.out.put(r)
 
     async def _sleep(self, seconds: float) -> None:
@@ -96,18 +99,37 @@ class BleWorker(threading.Thread):
                 await self._sleep(3600)
                 continue
             self._last_heard = time.monotonic()
+            self._readings = 0
             stop = asyncio.Event()
             task = asyncio.ensure_future(rubicson.listen(self._on_reading, stop=stop))
+            self._log("scan started")
             silent = False
             while not task.done() and self.enabled and not self._quit:
                 await self._sleep(1)
                 if time.monotonic() - self._last_heard > self.RESTART_AFTER_S:
                     silent = True
                     break
+            reason = ("quit" if self._quit else "stopped by user" if not self.enabled
+                      else f"nothing heard for {self.RESTART_AFTER_S}s" if silent else "scan ended by itself")
+            self._log(f"stopping scan ({reason}; {self._readings} readings)")
             stop.set()
+            # bleak's WinRT scanner can wait forever for Windows to confirm a start or stop.
+            # Never let that block us: give it a few seconds, then cancel, then abandon it.
+            await asyncio.wait({task}, timeout=self.STOP_TIMEOUT_S)
+            if not task.done():
+                self._log(f"scan did not stop within {self.STOP_TIMEOUT_S}s, cancelling")
+                task.cancel()
+                await asyncio.wait({task}, timeout=2)
+            if not task.done():
+                self._log("scan still stuck, abandoning it")
+                self.out.put(("ble", "restart"))
+                continue  # leave the stuck scan behind and start a fresh one
             try:
-                await task
+                task.result()
+            except asyncio.CancelledError:
+                pass
             except Exception as e:  # noqa: BLE001  - adapter off, driver hiccup, ...
+                self._log(f"scan error: {type(e).__name__}: {e}")
                 if self.enabled and not self._quit:
                     self.out.put(e)
                     await self._sleep(self.RETRY_AFTER_ERROR_S)
@@ -115,6 +137,17 @@ class BleWorker(threading.Thread):
             if silent and self.enabled and not self._quit:
                 self.out.put(("ble", "restart"))
                 await asyncio.sleep(0.5)  # give Windows a moment before the new scan
+
+    def _log(self, msg: str) -> None:
+        """Append to logs/ble-events.log, so connection problems can be diagnosed afterwards."""
+        try:
+            path = LOG_DIR / "ble-events.log"
+            if path.exists() and path.stat().st_size > 1_000_000:
+                path.replace(path.with_suffix(".old.log"))
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}  {msg}\n")
+        except OSError:
+            pass
 
     def _poke(self) -> None:
         if self.loop and self._wake:
