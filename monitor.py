@@ -21,6 +21,7 @@ import pathlib
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 import tkinter.font as tkfont
 
@@ -51,34 +52,92 @@ RESOURCE_DIR = pathlib.Path(getattr(sys, "_MEIPASS", pathlib.Path(__file__).pare
 
 
 class BleWorker(threading.Thread):
-    """Runs the asyncio BLE scanner in a background thread and pushes readings to a queue."""
+    """Runs the asyncio BLE scanner in a background thread and pushes readings to a queue.
+
+    While enabled it keeps itself alive: if the scan fails it retries, and if nothing has
+    been heard for RESTART_AFTER_S (Windows sometimes stops delivering advertisements
+    without any error, e.g. after sleep or a Bluetooth hiccup) the scanner is restarted.
+    Puts ("ble", "restart") on the queue each time it restarts after silence.
+    """
+
+    RESTART_AFTER_S = 20
+    RETRY_AFTER_ERROR_S = 3
 
     def __init__(self, out: queue.Queue):
         super().__init__(daemon=True)
         self.out = out
         self.loop: asyncio.AbstractEventLoop | None = None
-        self.stop_event: asyncio.Event | None = None
+        self.enabled = True
+        self._quit = False
+        self._wake: asyncio.Event | None = None
+        self._last_heard = time.monotonic()
 
     def run(self) -> None:
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
-        self.stop_event = asyncio.Event()
-        while not self.stop_event.is_set():
+        self._wake = asyncio.Event()
+        self.loop.run_until_complete(self._main())
+
+    def _on_reading(self, r) -> None:
+        self._last_heard = time.monotonic()
+        self.out.put(r)
+
+    async def _sleep(self, seconds: float) -> None:
+        """Sleep, but wake early when enabled/quit changes."""
+        self._wake.clear()
+        try:
+            await asyncio.wait_for(self._wake.wait(), seconds)
+        except asyncio.TimeoutError:
+            pass
+
+    async def _main(self) -> None:
+        while not self._quit:
+            if not self.enabled:
+                await self._sleep(3600)
+                continue
+            self._last_heard = time.monotonic()
+            stop = asyncio.Event()
+            task = asyncio.ensure_future(rubicson.listen(self._on_reading, stop=stop))
+            silent = False
+            while not task.done() and self.enabled and not self._quit:
+                await self._sleep(1)
+                if time.monotonic() - self._last_heard > self.RESTART_AFTER_S:
+                    silent = True
+                    break
+            stop.set()
             try:
-                self.loop.run_until_complete(rubicson.listen(self.out.put, stop=self.stop_event))
-            except Exception as e:  # noqa: BLE001  - keep scanning after adapter hiccups
-                self.out.put(e)
-                self.loop.run_until_complete(asyncio.sleep(3))
+                await task
+            except Exception as e:  # noqa: BLE001  - adapter off, driver hiccup, ...
+                if self.enabled and not self._quit:
+                    self.out.put(e)
+                    await self._sleep(self.RETRY_AFTER_ERROR_S)
+                continue
+            if silent and self.enabled and not self._quit:
+                self.out.put(("ble", "restart"))
+                await asyncio.sleep(0.5)  # give Windows a moment before the new scan
+
+    def _poke(self) -> None:
+        if self.loop and self._wake:
+            self.loop.call_soon_threadsafe(self._wake.set)
+
+    def set_enabled(self, enabled: bool) -> None:
+        self.enabled = enabled
+        self._poke()
 
     def stop(self) -> None:
-        if self.loop and self.stop_event:
-            self.loop.call_soon_threadsafe(self.stop_event.set)
+        self._quit = True
+        self._poke()
 
 
 def fmt_temp(v: float | None, unit: bool = True) -> str:
     if v is None:
         return "—"
     return f"{v:.1f}°C" if unit else f"{v:.1f}°"
+
+
+def fmt_age(s: float) -> str:
+    s = max(0, round(s))
+    return f"{s}s" if s < 60 else f"{s // 60} min" if s < 3600 else f"{s // 3600} h {s % 3600 // 60:02d} min"
 
 
 def fmt_minutes(m: float) -> str:
@@ -119,6 +178,8 @@ class Monitor(tk.Tk):
         self.was_reached = False
         self.flash_on = False
         self.bt_error: str | None = None
+        self.monitoring = True
+        self.reconnects = 0          # scanner restarts after silence, this session
         self._graph_xy: list[tuple[float, float, dt.datetime, float]] = []
         self._hover_x: int | None = None
 
@@ -133,6 +194,7 @@ class Monitor(tk.Tk):
         T.dark_titlebar(self)
         self.tray = Tray(on_show=lambda: self.q.put(("tray", "show")),
                          on_silence=lambda: self.q.put(("tray", "silence")),
+                         on_toggle=lambda: self.q.put(("tray", "toggle")),
                          on_exit=lambda: self.q.put(("tray", "exit")))
         self.worker = BleWorker(self.q)
         self.worker.start()
@@ -164,7 +226,9 @@ class Monitor(tk.Tk):
         self.signal_cv.pack(side="right")
         self.batt_cv = tk.Canvas(hdr, width=px(80), height=px(28), bg=T.BG, highlightthickness=0)
         self.batt_cv.pack(side="right", padx=(px(8), px(4)))
-        self.pill_cv = tk.Canvas(hdr, width=px(200), height=px(28), bg=T.BG, highlightthickness=0)
+        self.run_btn = T.FlatButton(hdr, "Stop", self.toggle_monitoring, small=True)
+        self.run_btn.pack(side="right", padx=(px(10), 0))
+        self.pill_cv = tk.Canvas(hdr, width=px(260), height=px(28), bg=T.BG, highlightthickness=0)
         self.pill_cv.pack(side="right", padx=(0, px(8)))
 
         # ---- main grid
@@ -288,6 +352,10 @@ class Monitor(tk.Tk):
                     self.bt_error = str(item) or type(item).__name__
                 elif isinstance(item, tuple) and item and item[0] == "tray":
                     self._on_tray(item[1])
+                elif isinstance(item, tuple) and item == ("ble", "restart"):
+                    self.reconnects += 1
+                elif not self.monitoring:
+                    pass  # a straggler from the scan that was just stopped
                 else:
                     self.bt_error = None
                     self._on_reading(item)
@@ -444,6 +512,8 @@ class Monitor(tk.Tk):
             self.focus_force()
         elif action == "silence":
             self._silence()
+        elif action == "toggle":
+            self.toggle_monitoring()
         elif action == "exit":
             self.quit_app()
 
@@ -477,6 +547,23 @@ class Monitor(tk.Tk):
             self.settings["tray_promoted"] = sys.executable
             save_settings(self.settings)
 
+    def toggle_monitoring(self) -> None:
+        """Stop listening to the thermometer, or start again. While running, the worker
+        reconnects by itself whenever the signal is lost."""
+        self.monitoring = not self.monitoring
+        self.worker.set_enabled(self.monitoring)
+        self.bt_error = None
+        if self.monitoring:
+            self.last = None  # show "searching" until the first fresh reading
+            self.run_btn.config(text="Stop")
+            self.run_btn.set_kind("secondary")
+        else:
+            self.alarm_silenced = False
+            self.run_btn.config(text="Start")
+            self.run_btn.set_kind("primary")
+        self.tray.set_monitoring(self.monitoring)
+        self._refresh()
+
     def quit_app(self) -> None:
         self.worker.stop()
         self.tray.stop()
@@ -485,6 +572,8 @@ class Monitor(tk.Tk):
 
     # ================================================================ state + render
     def _state(self) -> str:
+        if not self.monitoring:
+            return "stopped"
         if self.last is None:
             return "searching"
         if (dt.datetime.now() - self.last.time).total_seconds() > STALE_AFTER_S:
@@ -495,7 +584,7 @@ class Monitor(tk.Tk):
 
     def _refresh(self) -> None:
         cur, target = self.current_temp(), self._target()
-        reached = target is not None and cur is not None and cur >= target
+        reached = self.monitoring and target is not None and cur is not None and cur >= target
         if reached and not self.was_reached:
             self.tray.notify("Target reached", f"The probe is at {cur:.1f}°C (target {target:g}°C).")
         self.was_reached = reached
@@ -568,13 +657,15 @@ class Monitor(tk.Tk):
     def _draw_header(self) -> None:
         state = self._state()
         r = self.last
-        if self.bt_error and state in ("searching", "stale"):
+        if state == "stopped":
+            text, color = "Stopped", T.MUTED
+        elif self.bt_error and state in ("searching", "stale"):
             text, color = "Bluetooth problem: retrying", T.ALARM
         elif state == "searching":
             text, color = "Searching…", T.WARN
         elif state == "stale":
             age = (dt.datetime.now() - r.time).total_seconds()
-            text, color = f"No signal for {age:.0f}s", T.ALARM
+            text, color = f"No signal for {fmt_age(age)} · reconnecting", T.ALARM
         elif state == "noprobe":
             text, color = "No probe plugged in", T.WARN
         elif self.alarm_active or self.was_reached:
@@ -675,10 +766,12 @@ class Monitor(tk.Tk):
 
         # status line under the ring
         rate, eta = self.rate_per_min(), self.eta_minutes()
-        if state == "searching":
+        if state == "stopped":
+            txt, col = "Monitoring stopped. Press Start to listen again.", T.MUTED
+        elif state == "searching":
             txt, col = "Looking for the thermometer… (is it switched on?)", T.MUTED
         elif state == "stale":
-            txt, col = "Lost contact. Move closer or check the batteries.", T.ALARM
+            txt, col = "Lost contact, trying to reconnect… Move closer or check the batteries.", T.ALARM
         elif state == "noprobe":
             txt, col = "Plug the probe into the thermometer.", T.WARN
         elif target is not None and cur is not None and cur >= target:
@@ -817,7 +910,8 @@ class Monitor(tk.Tk):
         state, cur, target = self._state(), self.current_temp(), self._target()
         if state != "live" or cur is None:
             text, icon_state = "--", "idle"
-            tip = {"searching": "BBQ Thermometer: searching…", "stale": "BBQ Thermometer: no signal",
+            tip = {"searching": "BBQ Thermometer: searching…", "stale": "BBQ Thermometer: no signal, reconnecting",
+                   "stopped": "BBQ Thermometer: stopped",
                    "noprobe": "BBQ Thermometer: no probe"}.get(state, "BBQ Thermometer")
         else:
             text = f"{round(cur)}"

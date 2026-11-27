@@ -53,15 +53,19 @@ def render(text: str, state: str, size: int = 64) -> Image.Image:
 class Tray:
     """Callbacks run on the tray thread; marshal them to the UI thread yourself."""
 
-    def __init__(self, on_show: Callable[[], None], on_silence: Callable[[], None], on_exit: Callable[[], None]):
+    def __init__(self, on_show: Callable[[], None], on_silence: Callable[[], None],
+                 on_toggle: Callable[[], None], on_exit: Callable[[], None]):
         self.available = pystray is not None
         self.alarm = False
+        self.monitoring = True
         self._key: tuple | None = None
         if not self.available:
             return
         menu = pystray.Menu(
             pystray.MenuItem("Show window", lambda *_: on_show(), default=True),
             pystray.MenuItem("Silence alarm", lambda *_: on_silence(), visible=lambda _i: self.alarm),
+            pystray.MenuItem(lambda _i: "Stop monitoring" if self.monitoring else "Start monitoring",
+                             lambda *_: on_toggle()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Exit", lambda *_: on_exit()),
         )
@@ -79,6 +83,11 @@ class Tray:
             self.icon.title = tooltip[:120]
         if self.alarm != (state == "alarm"):
             self.alarm = state == "alarm"
+            self.icon.update_menu()
+
+    def set_monitoring(self, monitoring: bool) -> None:
+        self.monitoring = monitoring
+        if self.available:
             self.icon.update_menu()
 
     def notify(self, title: str, message: str) -> None:
