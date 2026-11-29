@@ -49,6 +49,16 @@ PRESETS = [
 ]
 
 RESOURCE_DIR = pathlib.Path(getattr(sys, "_MEIPASS", pathlib.Path(__file__).parent))
+SOUND_DIR = RESOURCE_DIR / "sounds"
+ALARM_SOUNDS = [  # file stem in sounds/, menu label
+    ("bright-chimes", "Bright chimes"),
+    ("three-tones", "Three tones"),
+    ("single-bell", "Single bell"),
+    ("soft-swell", "Soft swell"),
+    ("low-pulses", "Low pulses"),
+    ("high-shimmer", "High shimmer (quiet)"),
+]
+DEFAULT_SOUND = "bright-chimes"
 
 
 class BleWorker(threading.Thread):
@@ -207,6 +217,7 @@ class Monitor(tk.Tk):
         self.last: rubicson.Reading | None = None
         self.last_logged: tuple | None = None
         self.alarm_active = False
+        self.alarm_sound_on = False   # the looping alarm sound is playing
         self.alarm_silenced = False
         self.was_reached = False
         self.flash_on = False
@@ -298,13 +309,18 @@ class Monitor(tk.Tk):
         row.pack(fill="x", pady=(px(10), 0))
         T.FlatButton(row, "−", lambda: self._nudge_target(-1)).pack(side="left")
         saved_target = self.settings.get("target_c")
+        self.target_c: float | None = None if saved_target is None else float(saved_target)
+        self._target_job: str | None = None
         self.target_var = tk.StringVar(value="" if saved_target is None else f"{saved_target:g}")
         te = T.entry(row, self.target_var, width=5, font=F.input, justify="center")
         te.pack(side="left", padx=px(6))
+        te.bind("<KeyRelease>", lambda _e: self._on_target_typed())
+        te.bind("<Return>", self._apply_target)
+        te.bind("<KP_Enter>", self._apply_target)
+        te.bind("<FocusOut>", self._apply_target)
         T.FlatButton(row, "+", lambda: self._nudge_target(1)).pack(side="left")
         tk.Label(row, text="°C", bg=T.CARD, fg=T.MUTED, font=F.body).pack(side="left", padx=(px(8), 0))
-        T.FlatButton(row, "Clear", lambda: self.target_var.set(""), kind="ghost", small=True).pack(side="right")
-        self.target_var.trace_add("write", lambda *_: self._on_target_change())
+        T.FlatButton(row, "Clear", lambda: self._set_target_text(""), kind="ghost", small=True).pack(side="right")
 
         self.alarm_area = tk.Frame(tgt.body, bg=T.CARD)
         self.alarm_area.pack(fill="x", pady=(px(12), 0))
@@ -313,11 +329,29 @@ class Monitor(tk.Tk):
         self.alarm_hint.pack(anchor="w")
         self.silence_btn = T.FlatButton(self.alarm_area, "Silence alarm", self._silence, kind="danger")
 
+        # alarm sound picker
+        srow = tk.Frame(tgt.body, bg=T.CARD)
+        srow.pack(fill="x", pady=(px(10), 0))
+        tk.Label(srow, text="Sound:", bg=T.CARD, fg=T.MUTED, font=F.small).pack(side="left")
+        self.sound_btn = T.FlatButton(srow, "", self._show_sounds, kind="ghost", small=True)
+        self.sound_btn.pack(side="left", padx=(px(2), 0))
+        T.FlatButton(srow, "▶ Test", self._test_sound, kind="ghost", small=True).pack(side="left")
+        self.sound_var = tk.StringVar(value=self.settings.get("alarm_sound", DEFAULT_SOUND))
+        if self.sound_var.get() not in dict(ALARM_SOUNDS):
+            self.sound_var.set(DEFAULT_SOUND)
+        self.sounds_menu = tk.Menu(self, tearoff=0, bg=T.CARD_HI, fg=T.FG, activebackground=T.ACCENT,
+                                   activeforeground="#1a0f08", selectcolor=T.ACCENT, font=F.body, bd=0,
+                                   relief="flat")
+        for key, label in ALARM_SOUNDS:
+            self.sounds_menu.add_radiobutton(label=label, value=key, variable=self.sound_var,
+                                             command=self._on_sound_change)
+        self._update_sound_label()
+
         self.presets_menu = tk.Menu(self, tearoff=0, bg=T.CARD_HI, fg=T.FG, activebackground=T.ACCENT,
                                     activeforeground="#1a0f08", font=F.body, bd=0, relief="flat")
         for name, temp in PRESETS:
             self.presets_menu.add_command(label=f"{name}   {temp}°C",
-                                          command=lambda t=temp: self.target_var.set(str(t)))
+                                          command=lambda t=temp: self._set_target_text(str(t)))
 
         # stat tiles
         tiles = tk.Frame(right, bg=T.BG)
@@ -499,32 +533,110 @@ class Monitor(tk.Tk):
         self.cal_win = CalibrationDialog(self)
 
     # ================================================================ target
+    TARGET_TYPING_DELAY_MS = 1500
+
     def _target(self) -> float | None:
+        """The target in effect. Typed digits only take effect after a pause, Enter, or leaving the box."""
+        return self.target_c
+
+    def _typed_target(self) -> float | None:
         try:
             return float(self.target_var.get().replace(",", "."))
         except ValueError:
             return None
 
+    def _set_target_text(self, text: str) -> None:
+        """For buttons and presets: change the box and apply at once."""
+        self.target_var.set(text)
+        self._apply_target()
+
     def _nudge_target(self, delta: int) -> None:
-        t = self._target()
+        t = self._typed_target()
         if t is None:
             cur = self.current_temp()
             t = 60 if cur is None else round(cur)
-        self.target_var.set(f"{t + delta:g}")
+        self._set_target_text(f"{t + delta:g}")
 
     def _show_presets(self) -> None:
         b = self.presets_btn
         self.presets_menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
 
-    def _on_target_change(self) -> None:
+    def _on_target_typed(self) -> None:
+        """Typing in the box: wait until the user pauses, so "9" on the way to "91" doesn't set off the alarm."""
+        if self._target_job is not None:
+            self.after_cancel(self._target_job)
+        self._target_job = self.after(self.TARGET_TYPING_DELAY_MS, self._apply_target)
+
+    def _apply_target(self, _event=None) -> None:
+        if self._target_job is not None:
+            self.after_cancel(self._target_job)
+            self._target_job = None
+        new = self._typed_target()
+        if new == self.target_c:
+            return
+        self.target_c = new
         self.alarm_silenced = False
-        self.settings["target_c"] = self._target()
+        self.settings["target_c"] = new
         save_settings(self.settings)
         self._refresh()
 
     def _silence(self) -> None:
         self.alarm_silenced = True
         self._refresh()
+
+    # ================================================================ alarm sound
+    def _sound_path(self) -> pathlib.Path:
+        return SOUND_DIR / f"{self.sound_var.get()}.wav"
+
+    def _play(self, loop: bool) -> bool:
+        """Play the chosen sound asynchronously (looping for the alarm). False if it can't."""
+        path = self._sound_path()
+        if winsound is None or not path.exists():
+            return False
+        flags = winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT
+        if loop:
+            flags |= winsound.SND_LOOP
+        try:
+            winsound.PlaySound(str(path), flags)
+            return True
+        except RuntimeError:
+            return False
+
+    @staticmethod
+    def _stop_sound() -> None:
+        if winsound is not None:
+            try:
+                winsound.PlaySound(None, 0)
+            except RuntimeError:
+                pass
+
+    def _update_alarm_sound(self) -> None:
+        """Start the looping sound when the alarm goes off, stop it when silenced/cleared."""
+        if self.alarm_active and not self.alarm_sound_on:
+            self.alarm_sound_on = self._play(loop=True)
+        elif not self.alarm_active and self.alarm_sound_on:
+            self._stop_sound()
+            self.alarm_sound_on = False
+
+    def _update_sound_label(self) -> None:
+        self.sound_btn.config(text=f"{dict(ALARM_SOUNDS)[self.sound_var.get()]}  ▾")
+
+    def _show_sounds(self) -> None:
+        b = self.sound_btn
+        self.sounds_menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+
+    def _on_sound_change(self) -> None:
+        self.settings["alarm_sound"] = self.sound_var.get()
+        save_settings(self.settings)
+        self._update_sound_label()
+        if self.alarm_sound_on:
+            self.alarm_sound_on = self._play(loop=True)  # switch the ringing alarm to the new sound
+        else:
+            self._play(loop=False)  # preview
+
+    def _test_sound(self) -> None:
+        if not self.alarm_sound_on:
+            self._play(loop=False)
 
     def _on_range(self, value: str) -> None:
         self.settings["graph_range"] = value
@@ -598,6 +710,7 @@ class Monitor(tk.Tk):
         self._refresh()
 
     def quit_app(self) -> None:
+        self._stop_sound()
         self.worker.stop()
         self.tray.stop()
         self.log_fh.close()
@@ -624,6 +737,7 @@ class Monitor(tk.Tk):
         if not reached:
             self.alarm_silenced = False
         self.alarm_active = reached and not self.alarm_silenced
+        self._update_alarm_sound()
 
         # tiles
         since = f"since {self.sess_start:%H:%M}"
@@ -679,10 +793,8 @@ class Monitor(tk.Tk):
     def _tick(self) -> None:
         """Twice a second: staleness, alarm flash/beep, moving graph."""
         self.flash_on = not self.flash_on
-        if self.alarm_active and self.flash_on and winsound:
-            threading.Thread(target=lambda: winsound.Beep(1800, 300), daemon=True).start()
-        elif self.alarm_active and self.flash_on:
-            self.bell()
+        if self.alarm_active and self.flash_on and not self.alarm_sound_on:
+            self.bell()  # fallback when the sound file can't be played
         self._refresh()
         self.after(500, self._tick)
 
