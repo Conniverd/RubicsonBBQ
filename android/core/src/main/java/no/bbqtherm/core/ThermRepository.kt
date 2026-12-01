@@ -20,6 +20,7 @@ data class ThermState(
     val sessionMax: Double? = null,
     val target: Double? = null,
     val alarmEnabled: Boolean = true,
+    val alarmTone: AlarmTone = AlarmTone.DEFAULT,
     val alarmActive: Boolean = false,
     val silenced: Boolean = false,
     val calibration: Calibration = Calibration(),
@@ -82,7 +83,9 @@ object ThermRepository {
     fun init(context: Context) {
         if (settings != null) return
         val s = Settings(context).also { settings = it }
-        _state.update { it.copy(target = s.targetC, alarmEnabled = s.alarmEnabled, calibration = s.calibration) }
+        _state.update {
+            it.copy(target = s.targetC, alarmEnabled = s.alarmEnabled, alarmTone = s.alarmTone, calibration = s.calibration)
+        }
     }
 
     fun setRunning(running: Boolean, error: String? = null) =
@@ -123,6 +126,11 @@ object ThermRepository {
     fun setTarget(c: Double?) {
         settings?.targetC = c
         _state.update { evaluateAlarm(it.copy(target = c, silenced = false)) }
+    }
+
+    fun setAlarmTone(tone: AlarmTone) {
+        settings?.alarmTone = tone
+        _state.update { it.copy(alarmTone = tone) }
     }
 
     fun setAlarmEnabled(on: Boolean) {

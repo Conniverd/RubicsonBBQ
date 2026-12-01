@@ -55,6 +55,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.ui.platform.LocalContext
+import no.bbqtherm.core.AlarmSound
+import no.bbqtherm.core.AlarmTone
 import no.bbqtherm.core.Calibration
 import no.bbqtherm.core.Status
 import no.bbqtherm.core.ThermRepository
@@ -279,6 +282,33 @@ private fun TargetCard(s: ThermState) = Card(Modifier.fillMaxWidth()) {
                 }
             }
         }
+        SoundRow(s)
+    }
+}
+
+@Composable
+private fun SoundRow(s: ThermState) {
+    val context = LocalContext.current
+    var open by remember { mutableStateOf(false) }
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 10.dp)) {
+        Text("Sound", color = C.Muted, fontSize = 13.sp)
+        Spacer(Modifier.width(4.dp))
+        Box {
+            TextButton(onClick = { open = true }) { Text("${s.alarmTone.label}  ▾", color = C.Fg) }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                AlarmTone.entries.forEach { tone ->
+                    DropdownMenuItem(
+                        text = { Text((if (tone == s.alarmTone) "✓  " else "     ") + tone.label) },
+                        onClick = {
+                            ThermRepository.setAlarmTone(tone)
+                            AlarmSound.preview(context, tone)
+                            open = false
+                        })
+                }
+            }
+        }
+        Spacer(Modifier.weight(1f))
+        TextButton(onClick = { AlarmSound.preview(context, s.alarmTone) }) { Text("▶ Test", color = C.Accent) }
     }
 }
 

@@ -43,6 +43,8 @@ import androidx.wear.compose.material.MaterialTheme
 import androidx.wear.compose.material.Scaffold
 import androidx.wear.compose.material.Text
 import androidx.wear.compose.material.TimeText
+import androidx.compose.ui.platform.LocalContext
+import no.bbqtherm.core.AlarmSound
 import no.bbqtherm.core.Status
 import no.bbqtherm.core.ThermRepository
 import no.bbqtherm.core.ThermScanner
@@ -109,6 +111,20 @@ fun WearApp(denied: Boolean, onStart: () -> Unit, onStop: () -> Unit) {
                     )
                 }
                 item { TargetRow(s) }
+                item {
+                    val context = LocalContext.current
+                    Chip(
+                        onClick = {
+                            val tone = s.alarmTone.next()
+                            ThermRepository.setAlarmTone(tone)
+                            AlarmSound.preview(context, tone)
+                        },
+                        label = { Text("Sound") },
+                        secondaryLabel = { Text(s.alarmTone.label) },
+                        colors = ChipDefaults.secondaryChipColors(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 item {
                     Text(
                         "Max ${formatTemp(s.calSessionMax)}   Min ${formatTemp(s.calSessionMin)}",

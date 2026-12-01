@@ -968,7 +968,7 @@ class Monitor(tk.Tk):
             return pad_t + (hi - v) / (hi - lo) * (y_end - pad_t)
 
         # horizontal grid + labels
-        step = next(s for s in (1, 2, 5, 10, 20, 25, 50, 100) if (hi - lo) / s <= 5)
+        step = next((s for s in (1, 2, 5, 10, 20, 25, 50, 100) if (hi - lo) / s <= 5), 200)
         v = math.ceil(lo / step) * step
         while v <= hi:
             y = Y(v)
@@ -976,14 +976,20 @@ class Monitor(tk.Tk):
             c.create_text(pad_l - px(8), y, text=f"{v:g}°", fill=T.FAINT, anchor="e", font=F.small)
             v += step
         # time ticks aligned to the clock
-        tstep = next(s for s in (30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400) if total / s <= 6)
-        first = math.ceil(t0.timestamp() / tstep) * tstep
+        # (runs of more than a day used to find no step here, and the graph stayed empty)
+        tstep = next((s for s in (30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400)
+                      if total / s <= 6), 86400 * math.ceil(total / 86400 / 6))
+        if tstep >= 3600:  # align to local clock hours, not UTC
+            off = -time.localtime(t0.timestamp()).tm_gmtoff
+            first = math.ceil((t0.timestamp() - off) / tstep) * tstep + off
+        else:
+            first = math.ceil(t0.timestamp() / tstep) * tstep
         tt = first
         while tt <= now.timestamp():
             x = X(dt.datetime.fromtimestamp(tt))
             if pad_l + px(10) < x < x_end - px(10):
                 c.create_line(x, y_end, x, y_end + px(4), fill=T.BORDER)
-                fmt = "%H:%M:%S" if tstep < 60 else "%H:%M"
+                fmt = "%H:%M:%S" if tstep < 60 else "%H:%M" if total < 86400 else "%a %H:%M"
                 c.create_text(x, y_end + px(14), text=dt.datetime.fromtimestamp(tt).strftime(fmt),
                               fill=T.FAINT, font=F.small)
             tt += tstep

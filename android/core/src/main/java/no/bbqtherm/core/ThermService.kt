@@ -12,8 +12,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
-import android.media.AudioAttributes
-import android.media.RingtoneManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -91,6 +89,14 @@ abstract class ThermService : Service() {
                     .collectLatest { nm.notify(LIVE_NOTIFICATION_ID, buildLive(ThermRepository.state.value)) }
             }
             scope.launch {
+                // The chosen alarm sound loops on the alarm stream until silenced.
+                ThermRepository.state.map { it.alarmActive to it.alarmTone }.distinctUntilChanged()
+                    .collect { (active, tone) ->
+                        if (active) AlarmSound.ring(this@ThermService, tone)
+                        else if (AlarmSound.isRinging) AlarmSound.stop()
+                    }
+            }
+            scope.launch {
                 ThermRepository.state.map { it.alarmActive }.distinctUntilChanged().collectLatest { active ->
                     // Re-post while active so phone and watch keep buzzing until silenced.
                     while (active && isActive) {
@@ -115,6 +121,7 @@ abstract class ThermService : Service() {
         scanner.stop()
         unregisterReceiver(btReceiver)
         scope.cancel()
+        AlarmSound.stop()
         nm.cancel(NOTIF_ALARM)
         ThermRepository.setRunning(false)
         running = false
@@ -126,12 +133,14 @@ abstract class ThermService : Service() {
             NotificationChannel(CH_LIVE, "Live temperature", NotificationManager.IMPORTANCE_LOW).apply {
                 setShowBadge(false)
             })
+        // The old channel played the system alarm sound; the app now plays its own (AlarmSound),
+        // and a channel's sound can't be changed after creation, so it's replaced.
+        nm.deleteNotificationChannel("alarm")
         nm.createNotificationChannel(
             NotificationChannel(CH_ALARM, "Target reached", NotificationManager.IMPORTANCE_HIGH).apply {
                 enableVibration(true)
                 vibrationPattern = longArrayOf(0, 600, 300, 600, 300, 600)
-                setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
-                    AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build())
+                setSound(null, null)
             })
     }
 
@@ -193,7 +202,7 @@ abstract class ThermService : Service() {
         const val ACTION_STOP = "no.bbqtherm.STOP"
         const val ACTION_SILENCE = "no.bbqtherm.SILENCE"
         private const val CH_LIVE = "live"
-        private const val CH_ALARM = "alarm"
+        private const val CH_ALARM = "alarm_v2"
         const val LIVE_NOTIFICATION_ID = 1
         private const val NOTIF_ALARM = 2
         private const val ALARM_REPEAT_MS = 15_000L

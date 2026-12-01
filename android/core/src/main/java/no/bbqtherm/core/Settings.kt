@@ -14,6 +14,10 @@ class Settings(context: Context) {
         get() = p.getBoolean("alarm_enabled", true)
         set(v) = p.edit().putBoolean("alarm_enabled", v).apply()
 
+    var alarmTone: AlarmTone
+        get() = AlarmTone.fromName(p.getString("alarm_tone", null))
+        set(v) = p.edit().putString("alarm_tone", v.name).apply()
+
     var calibration: Calibration
         get() = Calibration(p.getFloat("gain", 1f).toDouble(), p.getFloat("offset_c", 0f).toDouble())
         set(v) = p.edit().putFloat("gain", v.gain.toFloat()).putFloat("offset_c", v.offset.toFloat()).apply()
