@@ -1,5 +1,5 @@
 """
-Desktop monitor for the Rubicson Smart BBQ Thermometer.
+Desktop monitor for the Rubicson Smart BBQ Thermometer and the iDigit A550 two-probe thermometer.
 
 Live probe temperature with a progress ring towards your target, session
 min/max, rate of rise and time-to-target, a graph, a target alarm, calibration,
@@ -25,6 +25,7 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 
+import idigit
 import rubicson
 import theme as T
 from appconfig import APP_DIR, LOG_DIR, SETTINGS_PATH, load_settings, save_settings  # noqa: F401
@@ -46,6 +47,7 @@ PRESETS = [
     ("Beef, rare", 52), ("Beef, medium rare", 57), ("Beef, medium", 63), ("Beef, well done", 71),
     ("Pork", 63), ("Pulled pork", 93), ("Brisket", 95),
     ("Chicken / turkey", 74), ("Fish", 60),
+    ("Sourdough bread", 96),
 ]
 
 RESOURCE_DIR = pathlib.Path(getattr(sys, "_MEIPASS", pathlib.Path(__file__).parent))
@@ -188,14 +190,67 @@ def fmt_minutes(m: float) -> str:
     return f"{m} min" if m < 60 else f"{m // 60} h {m % 60:02d} min"
 
 
+def blend(color: str, bg: str, a: float) -> str:
+    """Mix colour into background (a = colour share), for dimmed fills on the dark canvas."""
+    c1 = [int(color[i:i + 2], 16) for i in (1, 3, 5)]
+    c2 = [int(bg[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(a * x + (1 - a) * y):02x}" for x, y in zip(c1, c2))
+
+
+# key, display name, graph/card colour, uses the Rubicson calibration
+PROBE_DEFS = [
+    ("rub", "Rubicson", T.ACCENT, True),
+    ("id1", "iDigit 1", "#4da3ff", False),
+    ("id2", "iDigit 2", "#b98cff", False),
+]
+
+
+class Probe:
+    """One temperature probe: its readings, session min/max, target and alarm state.
+
+    Values are stored *uncalibrated*; calibration (Rubicson only) is applied for display.
+    """
+
+    def __init__(self, key: str, name: str, color: str, calibrated: bool):
+        self.key, self.name, self.color, self.calibrated = key, name, color, calibrated
+        self.history: list[tuple[dt.datetime, float]] = []
+        self.sess_min: float | None = None
+        self.sess_max: float | None = None
+        self.sess_start = dt.datetime.now()
+        self.value: float | None = None          # latest reading, None = no probe plugged in
+        self.last_time: dt.datetime | None = None
+        self.target: float | None = None
+        self.alarm_silenced = False
+        self.was_reached = False
+        self.alarm_active = False
+
+    def add(self, t: dt.datetime, value: float | None) -> None:
+        self.last_time = t
+        self.value = value
+        if value is None:
+            return
+        if not self.history or (t - self.history[-1][0]).total_seconds() >= 1:
+            self.history.append((t, value))
+        self.sess_min = value if self.sess_min is None else min(self.sess_min, value)
+        self.sess_max = value if self.sess_max is None else max(self.sess_max, value)
+
+    def reset_session(self) -> None:
+        self.sess_min = self.sess_max = self.value
+        self.sess_start = dt.datetime.now()
+
+    def forget_live(self) -> None:
+        self.value = None
+        self.last_time = None
+
+
 class Monitor(tk.Tk):
     def __init__(self) -> None:
         T.enable_dpi_awareness()
         super().__init__()
         T.init(self)
         self.title("BBQ Thermometer")
-        self.geometry(f"{px(1040)}x{px(680)}")
-        self.minsize(px(900), px(600))
+        self.geometry(f"{px(1080)}x{px(720)}")
+        self.minsize(px(960), px(660))
         self.configure(bg=T.BG)
         self.icon_path = str(RESOURCE_DIR / "icon.ico")
         try:
@@ -207,19 +262,26 @@ class Monitor(tk.Tk):
         self.settings = load_settings()
         self.offset: float = float(self.settings.get("offset_c", 0.0))
         self.gain: float = float(self.settings.get("gain", 1.0))
-        # history and session min/max hold *uncalibrated* values; calibration is
-        # applied when displaying, so changing calibration updates everything.
-        self.history: list[tuple[dt.datetime, float]] = []
-        self.sess_min: float | None = None
-        self.sess_max: float | None = None
-        self.sess_start = dt.datetime.now()
+        # Probes hold *uncalibrated* values; calibration is applied when displaying,
+        # so changing calibration updates everything.
+        self.probes = [Probe(*d) for d in PROBE_DEFS]
+        self.pmap = {p.key: p for p in self.probes}
+        self.rub = self.pmap["rub"]
+        targets = dict(self.settings.get("targets") or {})
+        if "target_c" in self.settings and "rub" not in targets:  # settings from before iDigit support
+            targets["rub"] = self.settings["target_c"]
+        for p in self.probes:
+            t = targets.get(p.key)
+            p.target = None if t is None else float(t)
+        self.sel = self.pmap.get(self.settings.get("selected_probe"), self.rub)
         self.cal_win: CalibrationDialog | None = None
-        self.last: rubicson.Reading | None = None
+        self.last: rubicson.Reading | None = None   # latest Rubicson advertisement
+        self.idigit_status = "searching"
+        self.idigit_address: str | None = self.settings.get("idigit_address")
+        self.idigit_battery: int | None = None
         self.last_logged: tuple | None = None
-        self.alarm_active = False
+        self.alarm_active = False     # any probe alarming
         self.alarm_sound_on = False   # the looping alarm sound is playing
-        self.alarm_silenced = False
-        self.was_reached = False
         self.flash_on = False
         self.bt_error: str | None = None
         self.monitoring = True
@@ -232,7 +294,8 @@ class Monitor(tk.Tk):
         self.log_fh = self.log_path.open("w", newline="", encoding="utf-8")
         self.log = csv.writer(self.log_fh)
         self.log.writerow(["time", "probe_c", "probe_uncalibrated_c", "gain", "offset_c", "session_min_c",
-                           "session_max_c", "device_max_c", "device_min_c", "battery", "rssi", "raw_hex"])
+                           "session_max_c", "device_max_c", "device_min_c", "battery", "rssi", "raw_hex",
+                           "idigit1_c", "idigit2_c", "idigit_battery"])
 
         self._build_ui()
         T.dark_titlebar(self)
@@ -242,6 +305,8 @@ class Monitor(tk.Tk):
                          on_exit=lambda: self.q.put(("tray", "exit")))
         self.worker = BleWorker(self.q)
         self.worker.start()
+        self.idigit_worker = idigit.IDigitWorker(self.q, self.idigit_address, log=self.worker._log)
+        self.idigit_worker.start()
         self.protocol("WM_DELETE_WINDOW", self._on_close_button)
         self.after(200, self._poll)
         self.after(500, self._tick)
@@ -290,7 +355,7 @@ class Monitor(tk.Tk):
         # hero ring
         hero = T.Card(left, pad=18)
         hero.pack(fill="x")
-        self.ring = tk.Canvas(hero.body, width=px(300), height=px(300), bg=T.CARD, highlightthickness=0)
+        self.ring = tk.Canvas(hero.body, width=px(260), height=px(260), bg=T.CARD, highlightthickness=0)
         self.ring.pack()
         self.hero_status = tk.Label(hero.body, text="Looking for the thermometer…", bg=T.CARD, fg=T.MUTED,
                                     font=F.body_sb)
@@ -301,17 +366,16 @@ class Monitor(tk.Tk):
         tgt.pack(fill="both", expand=True, pady=(px(16), 0))
         top = tk.Frame(tgt.body, bg=T.CARD)
         top.pack(fill="x")
-        T.caps_label(top, "Target").pack(side="left")
+        self.target_title = T.caps_label(top, "Target")
+        self.target_title.pack(side="left")
         self.presets_btn = T.FlatButton(top, "Presets  ▾", self._show_presets, kind="ghost", small=True)
         self.presets_btn.pack(side="right")
 
         row = tk.Frame(tgt.body, bg=T.CARD)
         row.pack(fill="x", pady=(px(10), 0))
         T.FlatButton(row, "−", lambda: self._nudge_target(-1)).pack(side="left")
-        saved_target = self.settings.get("target_c")
-        self.target_c: float | None = None if saved_target is None else float(saved_target)
         self._target_job: str | None = None
-        self.target_var = tk.StringVar(value="" if saved_target is None else f"{saved_target:g}")
+        self.target_var = tk.StringVar(value="" if self.sel.target is None else f"{self.sel.target:g}")
         te = T.entry(row, self.target_var, width=5, font=F.input, justify="center")
         te.pack(side="left", padx=px(6))
         te.bind("<KeyRelease>", lambda _e: self._on_target_typed())
@@ -353,6 +417,33 @@ class Monitor(tk.Tk):
             self.presets_menu.add_command(label=f"{name}   {temp}°C",
                                           command=lambda t=temp: self._set_target_text(str(t)))
 
+        # probe cards: one per probe, click to show it in the ring / tiles / target
+        strip = tk.Frame(right, bg=T.BG)
+        strip.pack(fill="x", pady=(0, px(12)))
+        self.cards: dict[str, dict] = {}
+        for i, p in enumerate(self.probes):
+            strip.columnconfigure(i, weight=1, uniform="cards")
+            card = T.Card(strip, pad=10)
+            card.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else px(12), 0))
+            head = tk.Frame(card.body, bg=T.CARD)
+            head.pack(fill="x")
+            dot = tk.Canvas(head, width=px(10), height=px(10), bg=T.CARD, highlightthickness=0)
+            dot.create_oval(1, 1, px(10) - 1, px(10) - 1, fill=p.color, outline="")
+            dot.pack(side="left", padx=(0, px(6)))
+            name = T.caps_label(head, p.name)
+            name.pack(side="left")
+            badge = tk.Label(head, text="", bg=T.CARD, fg=T.MUTED, font=F.caps)
+            badge.pack(side="right")
+            temp = tk.Label(card.body, text="—", bg=T.CARD, fg=T.FG, font=F.value)
+            temp.pack(anchor="w", pady=(px(2), 0))
+            sub = tk.Label(card.body, text="", bg=T.CARD, fg=T.MUTED, font=F.small)
+            sub.pack(anchor="w")
+            widgets = [card, card.body, head, dot, name, badge, temp, sub]
+            for w in widgets:
+                w.bind("<Button-1>", lambda _e, key=p.key: self._select_probe(key))
+                w.config(cursor="hand2")
+            self.cards[p.key] = {"card": card, "badge": badge, "temp": temp, "sub": sub}
+
         # stat tiles
         tiles = tk.Frame(right, bg=T.BG)
         tiles.pack(fill="x")
@@ -389,11 +480,17 @@ class Monitor(tk.Tk):
         self.canvas.bind("<Configure>", lambda _e: self._draw_graph())
         self.canvas.bind("<Motion>", self._on_graph_motion)
         self.canvas.bind("<Leave>", self._on_graph_leave)
+        self.legend = tk.Frame(gh, bg=T.CARD)
+        self.legend.pack(side="left", padx=(px(14), 0))
+        self.legend_items: dict[str, tk.Label] = {}
+        for p in self.probes:
+            lbl = tk.Label(self.legend, text=f"● {p.name}", bg=T.CARD, fg=p.color, font=F.small)
+            self.legend_items[p.key] = lbl
 
         # ---- footer
         foot = tk.Frame(root, bg=T.BG)
-        foot.pack(fill="x", pady=(px(12), 0))
-        tk.Label(foot, text="Calibration:", bg=T.BG, fg=T.FAINT, font=F.small).pack(side="left")
+        foot.pack(fill="x", side="bottom", pady=(px(12), 0), before=main)  # always visible
+        tk.Label(foot, text="Rubicson calibration:", bg=T.BG, fg=T.FAINT, font=F.small).pack(side="left")
         self.cal_lbl = tk.Label(foot, text="", bg=T.BG, fg=T.MUTED, font=F.small)
         self.cal_lbl.pack(side="left", padx=(px(4), px(6)))
         T.FlatButton(foot, "Calibrate…", self._open_calibration, kind="ghost", small=True).pack(side="left")
@@ -421,6 +518,9 @@ class Monitor(tk.Tk):
                     self._on_tray(item[1])
                 elif isinstance(item, tuple) and item == ("ble", "restart"):
                     self.reconnects += 1
+                elif isinstance(item, tuple) and item and item[0] == "idigit":
+                    if self.monitoring:
+                        self._on_idigit(item)
                 elif not self.monitoring:
                     pass  # a straggler from the scan that was just stopped
                 else:
@@ -434,40 +534,54 @@ class Monitor(tk.Tk):
         """Apply calibration (corrected = gain * probe + offset) to an uncalibrated temperature."""
         return None if v is None else round(self.gain * v + self.offset, 1) + 0.0  # +0.0 avoids "-0.0"
 
+    def _pcal(self, p: Probe, v: float | None) -> float | None:
+        """Display value for a probe: Rubicson calibration applied, iDigit as-is."""
+        if v is None:
+            return None
+        return self._cal(v) if p.calibrated else round(v, 1) + 0.0
+
+    @property
+    def history(self) -> list[tuple[dt.datetime, float]]:
+        """Rubicson history (used by the calibration dialog)."""
+        return self.rub.history
+
     def stability(self) -> tuple[bool, float | None]:
-        """(stable?, spread in degC) of the uncalibrated probe over the last STABLE_WINDOW_S seconds."""
-        if not self.history or self.last is None or not self.last.probe_connected:
+        """(stable?, spread in degC) of the uncalibrated Rubicson probe over the last STABLE_WINDOW_S seconds."""
+        h = self.rub.history
+        if not h or self.last is None or not self.last.probe_connected:
             return False, None
         now = dt.datetime.now()
-        recent = [v for t, v in self.history if (now - t).total_seconds() <= STABLE_WINDOW_S]
-        span = (now - self.history[0][0]).total_seconds()
+        recent = [v for t, v in h if (now - t).total_seconds() <= STABLE_WINDOW_S]
+        span = (now - h[0][0]).total_seconds()
         if len(recent) < 2 or span < STABLE_WINDOW_S:
             return False, None
         spread = max(recent) - min(recent)
         return spread <= STABLE_TOLERANCE_C, spread
 
-    def current_temp(self) -> float | None:
-        """Calibrated current probe temperature, or None."""
-        if self.last is None or not self.last.probe_connected:
-            return None
-        return self._cal(self.last.current)
+    def current_temp(self, p: Probe | None = None) -> float | None:
+        """Display temperature of a probe (default: the Rubicson, for the calibration dialog), or None."""
+        p = p or self.rub
+        return self._pcal(p, p.value)
 
-    def rate_per_min(self) -> float | None:
-        """Calibrated rate of change in degC/min (least squares over RATE_WINDOW_S)."""
-        if not self.history:
+    def rate_per_min(self, p: Probe | None = None) -> float | None:
+        """Rate of change in degC/min (least squares over RATE_WINDOW_S)."""
+        p = p or self.sel
+        if not p.history:
             return None
         now = dt.datetime.now()
-        pts = [(t, v) for t, v in self.history if (now - t).total_seconds() <= RATE_WINDOW_S]
+        pts = [(t, v) for t, v in p.history if (now - t).total_seconds() <= RATE_WINDOW_S]
         if len(pts) < 5 or (pts[-1][0] - pts[0][0]).total_seconds() < 60:
             return None
+        gain = self.gain if p.calibrated else 1.0
         xs = [(t - pts[0][0]).total_seconds() / 60 for t, _ in pts]
-        ys = [self.gain * v for _, v in pts]
+        ys = [gain * v for _, v in pts]
         mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
         den = sum((x - mx) ** 2 for x in xs)
         return None if den == 0 else sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
 
-    def eta_minutes(self) -> float | None:
-        cur, target, rate = self.current_temp(), self._target(), self.rate_per_min()
+    def eta_minutes(self, p: Probe | None = None) -> float | None:
+        p = p or self.sel
+        cur, target, rate = self.current_temp(p), p.target, self.rate_per_min(p)
         if cur is None or target is None or rate is None or cur >= target or rate < 0.05:
             return None
         m = (target - cur) / rate
@@ -475,27 +589,48 @@ class Monitor(tk.Tk):
 
     def _on_reading(self, r: rubicson.Reading) -> None:
         self.last = r
-        if r.current is not None and r.probe_connected:
-            if not self.history or (r.time - self.history[-1][0]).total_seconds() >= 1:
-                self.history.append((r.time, r.current))
-            self.sess_min = r.current if self.sess_min is None else min(self.sess_min, r.current)
-            self.sess_max = r.current if self.sess_max is None else max(self.sess_max, r.current)
-        key = (r.current, r.battery, self.gain, self.offset)
-        if key != self.last_logged:
-            self.last_logged = key
-            self.log.writerow([r.time.isoformat(timespec="seconds"), self.current_temp(), r.current,
-                               self.gain, self.offset, self._cal(self.sess_min), self._cal(self.sess_max),
-                               r.maximum, r.minimum, r.battery, r.rssi, r.raw.hex()])
-            self.log_fh.flush()
+        self.rub.add(r.time, r.current if r.probe_connected else None)
+        self._log_row(r.time)
         if self.cal_win is not None:
             self.cal_win.update_live()
         self._refresh()
 
+    def _on_idigit(self, item: tuple) -> None:
+        if item[1] == "status":
+            self.idigit_status = item[2]
+            if item[3] and item[3] != self.idigit_address:
+                self.idigit_address = item[3]
+                self.settings["idigit_address"] = item[3]  # stick to this unit from now on
+                save_settings(self.settings)
+        elif item[1] == "reading":
+            rd: idigit.ProbeReading = item[2]
+            p = self.pmap.get(f"id{rd.probe + 1}")
+            if p is None:
+                return
+            if rd.battery is not None:
+                self.idigit_battery = rd.battery
+            p.add(dt.datetime.fromtimestamp(rd.time), rd.temp_c)
+            self._log_row(dt.datetime.fromtimestamp(rd.time))
+        self._refresh()
+
+    def _log_row(self, t: dt.datetime) -> None:
+        """One CSV row whenever any shown value changes."""
+        r = self.last
+        id1, id2 = self.pmap["id1"].value, self.pmap["id2"].value
+        key = (r.current if r else None, r.battery if r else None, self.gain, self.offset,
+               id1, id2, self.idigit_battery)
+        if key == self.last_logged:
+            return
+        self.last_logged = key
+        self.log.writerow([t.isoformat(timespec="seconds"), self.current_temp(), r.current if r else None,
+                           self.gain, self.offset, self._cal(self.rub.sess_min), self._cal(self.rub.sess_max),
+                           r.maximum if r else None, r.minimum if r else None, r.battery if r else None,
+                           r.rssi if r else None, r.raw.hex() if r else None, id1, id2, self.idigit_battery])
+        self.log_fh.flush()
+
     def _reset_session(self) -> None:
-        self.sess_min = self.sess_max = None
-        if self.last and self.last.probe_connected and self.last.current is not None:
-            self.sess_min = self.sess_max = self.last.current
-        self.sess_start = dt.datetime.now()
+        for p in self.probes:
+            p.reset_session()
         self._refresh()
 
     # ================================================================ calibration
@@ -536,8 +671,18 @@ class Monitor(tk.Tk):
     TARGET_TYPING_DELAY_MS = 1500
 
     def _target(self) -> float | None:
-        """The target in effect. Typed digits only take effect after a pause, Enter, or leaving the box."""
-        return self.target_c
+        """The selected probe's target. Typed digits only take effect after a pause, Enter, or leaving the box."""
+        return self.sel.target
+
+    def _select_probe(self, key: str) -> None:
+        if key == self.sel.key:
+            return
+        self._apply_target()  # a half-typed target belongs to the probe it was typed for
+        self.sel = self.pmap[key]
+        self.settings["selected_probe"] = key
+        save_settings(self.settings)
+        self.target_var.set("" if self.sel.target is None else f"{self.sel.target:g}")
+        self._refresh()
 
     def _typed_target(self) -> float | None:
         try:
@@ -553,7 +698,7 @@ class Monitor(tk.Tk):
     def _nudge_target(self, delta: int) -> None:
         t = self._typed_target()
         if t is None:
-            cur = self.current_temp()
+            cur = self.current_temp(self.sel)
             t = 60 if cur is None else round(cur)
         self._set_target_text(f"{t + delta:g}")
 
@@ -572,16 +717,21 @@ class Monitor(tk.Tk):
             self.after_cancel(self._target_job)
             self._target_job = None
         new = self._typed_target()
-        if new == self.target_c:
+        p = self.sel
+        if new == p.target:
             return
-        self.target_c = new
-        self.alarm_silenced = False
-        self.settings["target_c"] = new
+        p.target = new
+        p.alarm_silenced = False
+        self.settings["targets"] = {q.key: q.target for q in self.probes if q.target is not None}
+        self.settings.pop("target_c", None)
         save_settings(self.settings)
         self._refresh()
 
     def _silence(self) -> None:
-        self.alarm_silenced = True
+        """Silence every probe that is ringing now."""
+        for p in self.probes:
+            if p.alarm_active:
+                p.alarm_silenced = True
         self._refresh()
 
     # ================================================================ alarm sound
@@ -697,13 +847,18 @@ class Monitor(tk.Tk):
         reconnects by itself whenever the signal is lost."""
         self.monitoring = not self.monitoring
         self.worker.set_enabled(self.monitoring)
+        self.idigit_worker.set_enabled(self.monitoring)
         self.bt_error = None
         if self.monitoring:
             self.last = None  # show "searching" until the first fresh reading
+            for p in self.probes:
+                p.forget_live()
+            self.idigit_status = "searching"
             self.run_btn.config(text="Stop")
             self.run_btn.set_kind("secondary")
         else:
-            self.alarm_silenced = False
+            for p in self.probes:
+                p.alarm_silenced = False
             self.run_btn.config(text="Start")
             self.run_btn.set_kind("primary")
         self.tray.set_monitoring(self.monitoring)
@@ -712,49 +867,104 @@ class Monitor(tk.Tk):
     def quit_app(self) -> None:
         self._stop_sound()
         self.worker.stop()
+        self.idigit_worker.stop()
         self.tray.stop()
         self.log_fh.close()
         self.destroy()
 
     # ================================================================ state + render
-    def _state(self) -> str:
+    def _state(self, p: Probe | None = None) -> str:
+        p = p or self.sel
         if not self.monitoring:
             return "stopped"
-        if self.last is None:
+        if p.last_time is None:
             return "searching"
-        if (dt.datetime.now() - self.last.time).total_seconds() > STALE_AFTER_S:
+        if (dt.datetime.now() - p.last_time).total_seconds() > STALE_AFTER_S:
             return "stale"
-        if not self.last.probe_connected:
+        if p.value is None:
             return "noprobe"
         return "live"
 
-    def _refresh(self) -> None:
-        cur, target = self.current_temp(), self._target()
-        reached = self.monitoring and target is not None and cur is not None and cur >= target
-        if reached and not self.was_reached:
-            self.tray.notify("Target reached", f"The probe is at {cur:.1f}°C (target {target:g}°C).")
-        self.was_reached = reached
-        if not reached:
-            self.alarm_silenced = False
-        self.alarm_active = reached and not self.alarm_silenced
+    def _update_alarms(self) -> None:
+        for p in self.probes:
+            cur = self.current_temp(p)
+            reached = (self.monitoring and p.target is not None and cur is not None and cur >= p.target
+                       and self._state(p) == "live")
+            if reached and not p.was_reached:
+                self.tray.notify(f"{p.name}: target reached",
+                                 f"{p.name} is at {cur:.1f}°C (target {p.target:g}°C).")
+            p.was_reached = reached
+            if not reached:
+                p.alarm_silenced = False
+            p.alarm_active = reached and not p.alarm_silenced
+        self.alarm_active = any(p.alarm_active for p in self.probes)
         self._update_alarm_sound()
 
+    def _update_cards(self) -> None:
+        for p in self.probes:
+            w = self.cards[p.key]
+            state, cur = self._state(p), self.current_temp(p)
+            selected = p is self.sel
+            w["card"].config(highlightbackground=p.color if selected else T.BORDER,
+                             highlightthickness=2 if selected else 1)
+            if state == "live" and cur is not None:
+                w["temp"].config(text=f"{cur:.1f}°C",
+                                 fg=T.ALARM if (p.alarm_active and self.flash_on) else T.FG)
+            else:
+                w["temp"].config(text="—", fg=T.FAINT)
+            if p.alarm_active:
+                badge, bcol = "ALARM", T.ALARM
+            elif p.was_reached:
+                badge, bcol = "DONE", T.GOOD
+            else:
+                badge, bcol = "", T.MUTED
+            w["badge"].config(text=badge, fg=bcol)
+            if state == "stopped":
+                sub = "stopped"
+            elif p.key != "rub" and self.idigit_status != "connected" and state != "live":
+                sub = {"searching": "looking for the iDigit…", "connecting": "connecting…",
+                       "lost": "connection lost, retrying…"}.get(self.idigit_status, "connecting…")
+            elif state == "searching":
+                sub = "searching…"
+            elif state == "stale":
+                sub = "no signal, reconnecting…"
+            elif state == "noprobe":
+                sub = "no probe plugged in"
+            elif p.target is None:
+                sub = "no target"
+            else:
+                eta = self.eta_minutes(p)
+                sub = f"→ {p.target:g}°C" + (f"  ·  {fmt_minutes(eta)}" if eta is not None and not p.was_reached else "")
+            w["sub"].config(text=sub)
+
+    def _refresh(self) -> None:
+        self._update_alarms()
+        self._update_cards()
+        p = self.sel
+        cur, target = self.current_temp(p), p.target
+        reached = p.was_reached
+        self.target_title.config(text=f"TARGET · {p.name.upper()}")
+
         # tiles
-        since = f"since {self.sess_start:%H:%M}"
-        self.tiles["max"][0].config(text=fmt_temp(self._cal(self.sess_max)))
+        since = f"since {p.sess_start:%H:%M}"
+        s_max, s_min = self._pcal(p, p.sess_max), self._pcal(p, p.sess_min)
+        self.tiles["max"][0].config(text=fmt_temp(s_max))
         self.tiles["max"][1].config(text=since)
-        self.tiles["min"][0].config(text=fmt_temp(self._cal(self.sess_min)))
+        self.tiles["min"][0].config(text=fmt_temp(s_min))
         self.tiles["min"][1].config(text=since)
-        # The thermometer's own max/min since power-on. Highlighted when it is beyond the
+        # The Rubicson's own max/min since power-on. Highlighted when it is beyond the
         # session value, i.e. something happened before the app started (or before a reset).
         r = self.last
-        dev_max = self._cal(r.maximum) if r is not None else None
-        dev_min = self._cal(r.minimum) if r is not None else None
-        s_max, s_min = self._cal(self.sess_max), self._cal(self.sess_min)
-        for key, v, beyond in (("max", dev_max, dev_max is not None and s_max is not None and dev_max > s_max + 0.2),
-                               ("min", dev_min, dev_min is not None and s_min is not None and dev_min < s_min - 0.2)):
-            self.device_tiles[key].config(text=f"Since power-on: {fmt_temp(v)}",
-                                          fg=T.ACCENT if beyond else T.MUTED)
+        if p.key == "rub":
+            dev_max = self._cal(r.maximum) if r is not None else None
+            dev_min = self._cal(r.minimum) if r is not None else None
+            for key, v, beyond in (("max", dev_max, dev_max is not None and s_max is not None and dev_max > s_max + 0.2),
+                                   ("min", dev_min, dev_min is not None and s_min is not None and dev_min < s_min - 0.2)):
+                self.device_tiles[key].config(text=f"Since power-on: {fmt_temp(v)}",
+                                              fg=T.ACCENT if beyond else T.MUTED)
+        else:
+            for key in ("max", "min"):
+                self.device_tiles[key].config(text="", fg=T.MUTED)
         rate = self.rate_per_min()
         self.tiles["rate"][0].config(text="—" if rate is None else f"{rate:+.1f}°/min")
         self.tiles["rate"][1].config(text="last 3 minutes" if rate is not None else "collecting data…")
@@ -771,20 +981,23 @@ class Monitor(tk.Tk):
 
         # alarm area
         if self.alarm_active:
+            ringing = [q.name for q in self.probes if q.alarm_active]
+            self.silence_btn.config(text=f"Silence alarm ({', '.join(ringing)})")
             self.alarm_hint.pack_forget()
             self.silence_btn.pack(fill="x")
         else:
             self.silence_btn.pack_forget()
             self.alarm_hint.pack(anchor="w")
             if target is None:
-                self.alarm_hint.config(text="Set a target to get an alarm when the food is done.")
+                self.alarm_hint.config(text=f"Set a target to get an alarm when {p.name} reaches it.")
             elif reached:
                 self.alarm_hint.config(text="Target reached. Alarm silenced.")
             else:
-                self.alarm_hint.config(text=f"Alarm sounds when the probe reaches {target:g}°C.")
+                self.alarm_hint.config(text=f"Alarm sounds when {p.name} reaches {target:g}°C.")
 
-        self.title(f"{cur:.1f}°C · BBQ Thermometer" if cur is not None and self._state() == "live"
-                   else "BBQ Thermometer")
+        live = [f"{self.current_temp(q):.0f}°" for q in self.probes
+                if self._state(q) == "live" and self.current_temp(q) is not None]
+        self.title(f"{' · '.join(live)} · BBQ Thermometer" if live else "BBQ Thermometer")
         self._draw_header()
         self._draw_ring()
         self._draw_graph()
@@ -800,25 +1013,36 @@ class Monitor(tk.Tk):
 
     # ---- header: status pill, battery, signal
     def _draw_header(self) -> None:
+        p = self.sel
         state = self._state()
         r = self.last
+        is_rub = p.key == "rub"
         if state == "stopped":
             text, color = "Stopped", T.MUTED
-        elif self.bt_error and state in ("searching", "stale"):
+        elif is_rub and self.bt_error and state in ("searching", "stale"):
             text, color = "Bluetooth problem: retrying", T.ALARM
+        elif not is_rub and state != "live" and self.idigit_status in ("searching", "connecting", "lost"):
+            text, color = {"searching": "Looking for the iDigit…", "connecting": "Connecting to the iDigit…",
+                           "lost": "iDigit lost · reconnecting"}[self.idigit_status], T.WARN
         elif state == "searching":
             text, color = "Searching…", T.WARN
         elif state == "stale":
-            age = (dt.datetime.now() - r.time).total_seconds()
+            age = (dt.datetime.now() - p.last_time).total_seconds()
             text, color = f"No signal for {fmt_age(age)} · reconnecting", T.ALARM
         elif state == "noprobe":
             text, color = "No probe plugged in", T.WARN
-        elif self.alarm_active or self.was_reached:
+        elif p.alarm_active or p.was_reached:
             text, color = "Target reached", T.GOOD
         else:
             text, color = "Live", T.GOOD
+        devices = []
         if r is not None:
-            self.device_lbl.config(text=f"Rubicson Smart BBQ · {r.address}")
+            devices.append(f"Rubicson {r.address}")
+        if self.idigit_address:
+            devices.append(f"iDigit {self.idigit_address}" +
+                           ("" if self.idigit_status == "connected" else f" ({self.idigit_status})"))
+        self.device_lbl.config(text=" · ".join(devices) if devices else "Searching for thermometers…")
+        battery = (r.battery if r is not None else None) if is_rub else self.idigit_battery
 
         c = self.pill_cv
         c.delete("all")
@@ -839,8 +1063,8 @@ class Monitor(tk.Tk):
         y0 = (h - bh) / 2
         c.create_rectangle(px(2), y0, px(2) + bw, y0 + bh, outline=T.MUTED, width=px(1.4))
         c.create_rectangle(px(2) + bw, y0 + bh * 0.3, px(2) + bw + px(3), y0 + bh * 0.7, fill=T.MUTED, outline="")
-        if r is not None:
-            lvl = max(0, min(100, r.battery))
+        if battery is not None:
+            lvl = max(0, min(100, battery))
             col = T.GOOD if lvl > 40 else T.WARN if lvl > 15 else T.ALARM
             c.create_rectangle(px(4), y0 + px(2), px(4) + (bw - px(4)) * lvl / 100, y0 + bh - px(2) + 1,
                                fill=col, outline="")
@@ -851,14 +1075,16 @@ class Monitor(tk.Tk):
         c.delete("all")
         h = c.winfo_reqheight()
         bars = 0
-        if r is not None and state != "stale":
+        if is_rub and r is not None and state != "stale":
             bars = 4 if r.rssi > -60 else 3 if r.rssi > -70 else 2 if r.rssi > -80 else 1
+        elif not is_rub and self.idigit_status == "connected" and state != "stale":
+            bars = 4  # connected link; the iDigit gives no signal strength while connected
         for i in range(4):
             x = px(4) + i * px(6)
             bh = px(4) + i * px(3.5)
             c.create_rectangle(x, h / 2 + px(7) - bh, x + px(4), h / 2 + px(7),
                                fill=T.FG if i < bars else T.BORDER, outline="")
-        if r is not None:
+        if is_rub and r is not None:
             c.create_text(px(32), h / 2, text=f"{r.rssi}", fill=T.MUTED, font=F.small, anchor="w")
 
     # ---- hero ring
@@ -872,15 +1098,17 @@ class Monitor(tk.Tk):
         box = (cx - rad, cy - rad, cx + rad, cy + rad)
         c.create_oval(*box, outline=T.GRID, width=width)
 
+        p = self.sel
         state = self._state()
-        cur, target = self.current_temp(), self._target()
+        cur, target = self.current_temp(p), p.target
         live = state == "live" and cur is not None
+        c.create_text(cx, cy - px(62), text=p.name.upper(), fill=p.color, font=F.caps)
 
         frac = None  # progress from 0 degC towards the target
         if live and target is not None:
             frac = 1.0 if cur >= target else 0.0 if target <= 0 else max(0.0, min(1.0, cur / target))
         if frac is not None and frac > 0:
-            color = T.ALARM if (self.alarm_active and self.flash_on) else T.GOOD if cur >= target else T.ACCENT
+            color = T.ALARM if (p.alarm_active and self.flash_on) else T.GOOD if cur >= target else p.color
             if frac >= 0.999:
                 c.create_oval(*box, outline=color, width=width)
             else:
@@ -893,7 +1121,7 @@ class Monitor(tk.Tk):
 
         if live:
             main_txt, main_col = f"{cur:.1f}", T.FG
-            if self.alarm_active and self.flash_on:
+            if p.alarm_active and self.flash_on:
                 main_col = T.ALARM
         elif state == "noprobe":
             main_txt, main_col = "No probe", T.MUTED
@@ -914,11 +1142,12 @@ class Monitor(tk.Tk):
         if state == "stopped":
             txt, col = "Monitoring stopped. Press Start to listen again.", T.MUTED
         elif state == "searching":
-            txt, col = "Looking for the thermometer… (is it switched on?)", T.MUTED
+            txt, col = f"Looking for the {p.name.split()[0]}… (is it switched on?)", T.MUTED
         elif state == "stale":
             txt, col = "Lost contact, trying to reconnect… Move closer or check the batteries.", T.ALARM
         elif state == "noprobe":
-            txt, col = "Plug the probe into the thermometer.", T.WARN
+            txt, col = (f"Plug probe {p.key[-1]} into the iDigit." if p.key != "rub"
+                        else "Plug the probe into the thermometer."), T.WARN
         elif target is not None and cur is not None and cur >= target:
             txt, col = f"Done! {cur - target:+.1f}° over target", T.GOOD
         elif target is not None and cur is not None:
@@ -942,19 +1171,32 @@ class Monitor(tk.Tk):
         pad_l, pad_r, pad_t, pad_b = px(42), px(16), px(12), px(26)
         span = GRAPH_WINDOWS.get(self.range.value)
         now = dt.datetime.now()
-        pts = self.history if span is None else [p for p in self.history if (now - p[0]).total_seconds() <= span]
-        pts = [(t, self.gain * v + self.offset) for t, v in pts]
         target = self._target()
 
-        if len(pts) < 2:
+        # one series per probe with data in the window; the selected probe is drawn on top
+        series: list[tuple[Probe, list[tuple[dt.datetime, float]]]] = []
+        for p in self.probes:
+            hist = p.history if span is None else [q for q in p.history if (now - q[0]).total_seconds() <= span]
+            pts = [(t, self._pcal(p, v)) for t, v in hist]
+            if len(pts) >= 2:
+                series.append((p, pts))
+        shown = [p.key for p in self.probes if len(series) > 1 and any(s[0] is p for s in series)]
+        if shown != getattr(self, "_legend_shown", None):  # re-pack only on change, in fixed order
+            self._legend_shown = shown
+            for lbl in self.legend_items.values():
+                lbl.pack_forget()
+            for key in shown:
+                self.legend_items[key].pack(side="left", padx=(0, px(8)))
+        series.sort(key=lambda s: s[0] is self.sel)  # selected last = on top
+        if not series:
             c.create_text(w / 2, h / 2, text="Waiting for data…", fill=T.FAINT, font=F.body)
             return
 
-        t0 = pts[0][0]
+        t0 = min(pts[0][0] for _, pts in series)
         if span is not None and (now - t0).total_seconds() >= span:
             t0 = now - dt.timedelta(seconds=span)
         total = max(30.0, (now - t0).total_seconds())
-        vals = [v for _, v in pts] + ([target] if target is not None else [])
+        vals = [v for _, pts in series for _, v in pts] + ([target] if target is not None else [])
         lo, hi = min(vals), max(vals)
         margin = max(2.0, (hi - lo) * 0.12)
         lo, hi = lo - margin, hi + margin
@@ -972,7 +1214,7 @@ class Monitor(tk.Tk):
         v = math.ceil(lo / step) * step
         while v <= hi:
             y = Y(v)
-            c.create_line(pad_l, y, x_end, y, fill=T.GRID)
+            c.create_line(pad_l, y, x_end, y, fill=T.GRID, tags="grid")
             c.create_text(pad_l - px(8), y, text=f"{v:g}°", fill=T.FAINT, anchor="e", font=F.small)
             v += step
         # time ticks aligned to the clock
@@ -994,18 +1236,7 @@ class Monitor(tk.Tk):
                               fill=T.FAINT, font=F.small)
             tt += tstep
 
-        # downsample to about one point per pixel
-        k = max(1, math.ceil(len(pts) / max(1, (x_end - pad_l))))
-        sample = pts[::k]
-        if sample[-1] is not pts[-1]:
-            sample.append(pts[-1])
-        coords: list[float] = []
-        for t, val in sample:
-            x, y = X(t), Y(val)
-            coords.extend((x, y))
-            self._graph_xy.append((x, y, t, val))
-
-        # target line
+        # target line (selected probe)
         if target is not None:
             y = Y(target)
             c.create_line(pad_l, y, x_end, y, fill=T.GOOD, dash=(px(6), px(4)), width=px(1.5))
@@ -1015,13 +1246,33 @@ class Monitor(tk.Tk):
             T.rounded_rect(c, x_end - lw, y - px(10), x_end, y + px(10), px(8), fill="#12271d", outline="")
             c.create_text(x_end - lw / 2, y, text=label, fill=T.GOOD, font=F.small)
 
-        # area + line
-        area = [coords[0], y_end] + coords + [coords[-2], y_end]
-        c.create_polygon(area, fill=T.ACCENT_DIM, outline="")
-        c.create_line(*coords, fill=T.ACCENT, width=px(2.4), capstyle="round", joinstyle="round")
-        x, y = coords[-2], coords[-1]
-        c.create_oval(x - px(8), y - px(8), x + px(8), y + px(8), fill=T.ACCENT_DIM, outline="")
-        c.create_oval(x - px(4), y - px(4), x + px(4), y + px(4), fill=T.ACCENT, outline=T.CARD, width=px(1.5))
+        for p, pts in series:
+            # downsample to about one point per pixel
+            k = max(1, math.ceil(len(pts) / max(1, (x_end - pad_l))))
+            sample = pts[::k]
+            if sample[-1] is not pts[-1]:
+                sample.append(pts[-1])
+            coords: list[float] = []
+            xy = []
+            for t, val in sample:
+                x, y = X(t), Y(val)
+                coords.extend((x, y))
+                xy.append((x, y, t, val))
+            top = p is series[-1][0]
+            if top:
+                self._graph_xy = xy  # hover follows the selected (top) series
+                dim = blend(p.color, T.CARD, 0.16)
+                area = c.create_polygon([coords[0], y_end] + coords + [coords[-2], y_end], fill=dim, outline="")
+                c.tag_lower(area)  # under every line, so colder probes stay visible
+                c.tag_raise(area, "grid")
+            c.create_line(*coords, fill=p.color, width=px(2.4 if top else 1.6), capstyle="round",
+                          joinstyle="round")
+            x, y = coords[-2], coords[-1]
+            if top:
+                c.create_oval(x - px(8), y - px(8), x + px(8), y + px(8), fill=blend(p.color, T.CARD, 0.25),
+                              outline="")
+            r = px(4 if top else 3)
+            c.create_oval(x - r, y - r, x + r, y + r, fill=p.color, outline=T.CARD, width=px(1.5))
 
         if self._hover_x is not None:
             self._draw_hover(self._hover_x)
@@ -1046,9 +1297,9 @@ class Monitor(tk.Tk):
         x, y, t, v = self._graph_xy[i]
         h = c.winfo_height()
         c.create_line(x, px(8), x, h - px(26), fill=T.FAINT, dash=(px(2), px(3)), tags="hover")
-        c.create_oval(x - px(5), y - px(5), x + px(5), y + px(5), fill=T.FG, outline=T.ACCENT, width=px(2),
+        c.create_oval(x - px(5), y - px(5), x + px(5), y + px(5), fill=T.FG, outline=self.sel.color, width=px(2),
                       tags="hover")
-        txt = f"{v:.1f}°C  ·  {t:%H:%M:%S}"
+        txt = f"{self.sel.name}  {v:.1f}°C  ·  {t:%H:%M:%S}"
         f = tkfont.Font(font=F.body_sb)
         tw, th = f.measure(txt) + px(18), px(26)
         bx = x + px(12) if x + px(12) + tw < c.winfo_width() else x - px(12) - tw
@@ -1058,12 +1309,12 @@ class Monitor(tk.Tk):
 
     # ---- tray
     def _update_tray(self) -> None:
-        state, cur, target = self._state(), self.current_temp(), self._target()
+        """Icon shows the selected probe (or a ringing one); the tooltip lists every live probe."""
+        ringing = [p for p in self.probes if p.alarm_active]
+        p = ringing[0] if ringing else self.sel
+        state, cur, target = self._state(p), self.current_temp(p), p.target
         if state != "live" or cur is None:
-            text, icon_state = "--", "idle"
-            tip = {"searching": "BBQ Thermometer: searching…", "stale": "BBQ Thermometer: no signal, reconnecting",
-                   "stopped": "BBQ Thermometer: stopped",
-                   "noprobe": "BBQ Thermometer: no probe"}.get(state, "BBQ Thermometer")
+            text, icon_state = "--", "alarm" if self.alarm_active else "idle"
         else:
             text = f"{round(cur)}"
             if self.alarm_active or (target is not None and cur >= target):
@@ -1072,15 +1323,19 @@ class Monitor(tk.Tk):
                 icon_state = "near"
             else:
                 icon_state = "normal"
-            tip = f"BBQ {cur:.1f}°C"
-            if target is not None:
-                tip += f"  ·  target {target:g}°C"
-                eta = self.eta_minutes()
-                if cur >= target:
-                    tip += "  ·  DONE"
-                elif eta is not None:
-                    tip += f"  ·  ~{fmt_minutes(eta)}"
-        self.tray.update(text, icon_state, tip)
+        lines = []
+        for q in self.probes:
+            s, v = self._state(q), self.current_temp(q)
+            if s == "live" and v is not None:
+                line = f"{q.name} {v:.1f}°C"
+                if q.target is not None:
+                    eta = self.eta_minutes(q)
+                    line += " DONE" if v >= q.target else f" → {q.target:g}" + (f" ~{fmt_minutes(eta)}" if eta else "")
+                lines.append(line)
+        if not lines:
+            lines.append("BBQ Thermometer: " + {"stopped": "stopped", "stale": "no signal"}.get(
+                self._state(self.rub), "searching…"))
+        self.tray.update(text, icon_state, "\n".join(lines))
 
 
 if __name__ == "__main__":

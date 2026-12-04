@@ -84,6 +84,7 @@ object C {
 val PRESETS = listOf(
     "Fish / salmon" to 52.0, "Beef rare" to 52.0, "Beef medium-rare" to 55.0, "Beef medium" to 60.0,
     "Lamb" to 60.0, "Pork" to 63.0, "Chicken / turkey" to 74.0, "Pulled pork" to 93.0, "Brisket" to 95.0,
+    "Sourdough bread" to 96.0,
 )
 
 @Composable

@@ -2,8 +2,8 @@
 Read-only exploration of the thermometer's GATT services.
 
 Connects, reads every readable characteristic and descriptor, subscribes to
-every notify/indicate characteristic, and re-reads the vendor characteristics
-(FFF1-FFF3) periodically to spot changes. Never writes characteristic values
+every notify/indicate characteristic, and re-reads every readable
+characteristic periodically to spot changes. Never writes characteristic values
 (subscribing only enables notifications, which is standard and reversible).
 
     .venv\\Scripts\\python probe_gatt.py [--seconds 120]
@@ -16,9 +16,7 @@ import pathlib
 
 from bleak import BleakClient, BleakScanner
 
-ADDR = "E0:E5:CF:79:BB:67"
-VENDOR = ["0000fff1-0000-1000-8000-00805f9b34fb", "0000fff2-0000-1000-8000-00805f9b34fb",
-          "0000fff3-0000-1000-8000-00805f9b34fb"]
+RUBICSON = "E0:E5:CF:79:BB:67"
 LOG = pathlib.Path(__file__).parent / "logs" / f"gatt-probe-{dt.datetime.now():%Y%m%d-%H%M%S}.log"
 LOG.parent.mkdir(exist_ok=True)
 fh = LOG.open("w", encoding="utf-8")
@@ -36,8 +34,8 @@ def show(b: bytes) -> str:
     return f"{b.hex(' ')}  |{txt}|  (len {len(b)})"
 
 
-async def main(seconds: float) -> None:
-    dev = await BleakScanner.find_device_by_address(ADDR, timeout=20)
+async def main(seconds: float, address: str, every: float) -> None:
+    dev = await BleakScanner.find_device_by_address(address, timeout=20)
     if not dev:
         log("Thermometer not found (is it on? is another app connected to it?)")
         return
@@ -75,15 +73,17 @@ async def main(seconds: float) -> None:
                 last: dict[str, bytes | str] = {}
                 end = asyncio.get_running_loop().time() + seconds
                 while asyncio.get_running_loop().time() < end and c.is_connected:
-                    for u in VENDOR:
+                    readable = [ch for s in c.services for ch in s.characteristics if "read" in ch.properties]
+                    for ch in readable:
+                        u = f"{ch.uuid[4:8]}@{ch.handle:04X}"
                         try:
-                            v: bytes | str = bytes(await c.read_gatt_char(u))
+                            v: bytes | str = bytes(await c.read_gatt_char(ch))
                         except Exception as e:  # noqa: BLE001
                             v = f"error: {e}"
                         if last.get(u) != v:
-                            log(f"READ {u[4:8]}: {show(v) if isinstance(v, bytes) else v}")
+                            log(f"READ {u}: {show(v) if isinstance(v, bytes) else v}")
                             last[u] = v
-                    await asyncio.sleep(10)
+                    await asyncio.sleep(every)
                 log(f"Done. Still connected: {c.is_connected}")
                 return
         except Exception as e:  # noqa: BLE001
@@ -94,5 +94,8 @@ async def main(seconds: float) -> None:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=float, default=120)
-    asyncio.run(main(ap.parse_args().seconds))
+    ap.add_argument("--address", default=RUBICSON)
+    ap.add_argument("--every", type=float, default=10, help="seconds between re-reads")
+    a = ap.parse_args()
+    asyncio.run(main(a.seconds, a.address, a.every))
     print(f"Log: {LOG}")
