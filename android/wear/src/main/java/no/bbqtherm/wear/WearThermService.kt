@@ -13,6 +13,9 @@ class WearThermService : ThermService() {
     // and is much kinder to the watch battery.
     override val lowPowerScan = true
 
+    // The iDigit allows one connection (and beeps on each); leave it to the phone.
+    override val useIDigit = false
+
     override fun decorate(builder: NotificationCompat.Builder, state: ThermState) {
         val touch = openApp() ?: return
         OngoingActivity.Builder(applicationContext, LIVE_NOTIFICATION_ID, builder)

@@ -59,6 +59,8 @@ import androidx.compose.ui.platform.LocalContext
 import no.bbqtherm.core.AlarmSound
 import no.bbqtherm.core.AlarmTone
 import no.bbqtherm.core.Calibration
+import no.bbqtherm.core.LinkStatus
+import no.bbqtherm.core.ProbeId
 import no.bbqtherm.core.Status
 import no.bbqtherm.core.ThermRepository
 import no.bbqtherm.core.ThermState
@@ -111,13 +113,17 @@ fun PhoneApp(
                 s.error != null -> Notice(s.error!!, "Retry", onStart)
             }
             if (s.alarmActive) AlarmBanner(s)
+            ProbeCards(s)
             Hero(s)
             TargetCard(s)
+            val rub = s.selected == ProbeId.RUB
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Tile("Session max", formatTemp(s.calSessionMax), "Since power-on: ${formatTemp(s.deviceMax)}",
-                    highlight = beyond(s.deviceMax, s.calSessionMax, up = true), modifier = Modifier.weight(1f))
-                Tile("Session min", formatTemp(s.calSessionMin), "Since power-on: ${formatTemp(s.deviceMin)}",
-                    highlight = beyond(s.deviceMin, s.calSessionMin, up = false), modifier = Modifier.weight(1f))
+                Tile("Session max", formatTemp(s.calSessionMax),
+                    if (rub) "Since power-on: ${formatTemp(s.deviceMax)}" else null,
+                    highlight = rub && beyond(s.deviceMax, s.calSessionMax, up = true), modifier = Modifier.weight(1f))
+                Tile("Session min", formatTemp(s.calSessionMin),
+                    if (rub) "Since power-on: ${formatTemp(s.deviceMin)}" else null,
+                    highlight = rub && beyond(s.deviceMin, s.calSessionMin, up = false), modifier = Modifier.weight(1f))
             }
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Tile("Rate", s.ratePerMin?.let { String.format(Locale.ROOT, "%+.1f°/min", Math.round(it * 10) / 10.0 + 0.0) } ?: "—", null,
@@ -134,8 +140,8 @@ fun PhoneApp(
                 else Button(onClick = onStart) { Text("Start") }
             }
             Text(
-                if (s.calibration.isIdentity) "Not calibrated"
-                else String.format(Locale.ROOT, "Calibration: ×%.4f %+.2f°C", s.calibration.gain, s.calibration.offset),
+                if (s.calibration.isIdentity) "Rubicson not calibrated"
+                else String.format(Locale.ROOT, "Rubicson calibration: ×%.4f %+.2f°C", s.calibration.gain, s.calibration.offset),
                 color = C.Faint, fontSize = 12.sp,
             )
         }
@@ -161,6 +167,13 @@ private fun Card(modifier: Modifier = Modifier, content: @Composable () -> Unit)
 private fun Caps(text: String) =
     Text(text.uppercase(), color = C.Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
 
+private fun linkText(s: ThermState): String? = when (s.idigit) {
+    LinkStatus.CONNECTING -> "connecting to iDigit…"
+    LinkStatus.LOST -> "iDigit lost, reconnecting…"
+    LinkStatus.SEARCHING, LinkStatus.OFF -> if (s.running) "looking for iDigit…" else null
+    LinkStatus.CONNECTED -> null
+}
+
 @Composable
 private fun Header(s: ThermState) {
     val (label, color) = when (s.status) {
@@ -170,13 +183,18 @@ private fun Header(s: ThermState) {
         Status.STALE -> "Signal lost" to C.Alarm
         Status.STOPPED -> "Stopped" to C.Faint
     }
+    val devices = buildList {
+        add(if (s.last != null) "Rubicson" else "Rubicson (searching)")
+        add(if (s.idigit == LinkStatus.CONNECTED) "iDigit" else "iDigit (${s.idigit.name.lowercase()})")
+    }.joinToString(" · ")
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("BBQ Thermometer", color = C.Fg, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-            Text(s.last?.address ?: "THERMSmart-Sensor", color = C.Faint, fontSize = 12.sp)
+            Text(devices, color = C.Faint, fontSize = 12.sp)
         }
-        s.last?.let {
-            Text("${it.battery}%  ·  ${it.rssi} dBm", color = C.Muted, fontSize = 12.sp)
+        s.battery(s.selected)?.let {
+            val rssi = if (s.selected == ProbeId.RUB) s.last?.rssi?.let { r -> "  ·  $r dBm" } ?: "" else ""
+            Text("$it%$rssi", color = C.Muted, fontSize = 12.sp)
             Spacer(Modifier.width(10.dp))
         }
         Row(
@@ -204,10 +222,52 @@ private fun AlarmBanner(s: ThermState) {
         Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(C.Alarm).padding(16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("Target reached — ${formatTemp(s.current)}", color = Color.White, fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.weight(1f))
+        Text("Target reached — " + s.ringing.joinToString(", ") { "${it.label} ${formatTemp(s.current(it))}" },
+            color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
         Button(onClick = ThermRepository::silence,
             colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = C.Alarm)) { Text("Silence") }
+    }
+}
+
+private fun ProbeId.color() = Color(argb)
+
+/** One small card per probe; tap to show that probe in the ring, tiles and target box. */
+@Composable
+private fun ProbeCards(s: ThermState) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ProbeId.entries.forEach { id ->
+            val p = s.probe(id)
+            val sel = id == s.selected
+            val cur = s.current(id)
+            val sub = when {
+                p.alarmActive -> "ALARM"
+                id.isIDigit && s.idigit != LinkStatus.CONNECTED && cur == null -> linkText(s) ?: "stopped"
+                s.status(id) == Status.NO_PROBE -> "no probe"
+                s.status(id) == Status.STALE -> "signal lost"
+                s.status(id) == Status.SEARCHING -> if (s.running) "searching…" else "stopped"
+                p.target != null -> {
+                    val t = p.target!!.roundToInt()
+                    s.etaMinutes(id)?.let { "→ $t° · ${eta(it)}" } ?: "→ $t°"
+                }
+                else -> "no target"
+            }
+            Column(
+                Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(C.Card)
+                    .border(if (sel) 2.dp else 1.dp, if (sel) id.color() else C.Border, RoundedCornerShape(12.dp))
+                    .clickable { ThermRepository.select(id) }.padding(horizontal = 10.dp, vertical = 8.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(id.color()))
+                    Spacer(Modifier.width(5.dp))
+                    Text(id.label.uppercase(), color = C.Muted, fontSize = 10.sp, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1)
+                }
+                Text(cur?.let { String.format(Locale.ROOT, "%.1f°", it) } ?: "—",
+                    color = if (cur == null) C.Faint else if (p.alarmActive) C.Alarm else C.Fg,
+                    fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+                Text(sub, color = if (p.alarmActive) C.Alarm else C.Muted, fontSize = 11.sp, maxLines = 1)
+            }
+        }
     }
 }
 
@@ -218,9 +278,9 @@ private fun Hero(s: ThermState) = Card(Modifier.fillMaxWidth()) {
         val t = s.target
         val frac = if (cur != null && t != null && t > 0) (cur / t).coerceIn(0.0, 1.0).toFloat() else 0f
         val ringColor = when {
-            s.alarmActive -> C.Alarm
+            s.probe(s.selected).alarmActive -> C.Alarm
             cur != null && t != null && cur >= t - 5 -> C.Warn
-            else -> C.Accent
+            else -> s.selected.color()
         }
         Canvas(Modifier.size(230.dp)) {
             val w = 16.dp.toPx()
@@ -230,7 +290,9 @@ private fun Hero(s: ThermState) = Card(Modifier.fillMaxWidth()) {
             if (frac > 0f) drawArc(ringColor, 135f, 270f * frac, false, Offset(inset, inset), arcSize,
                 style = Stroke(w, cap = StrokeCap.Round))
         }
-        Column(Modifier.padding(top = 52.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(Modifier.padding(top = 34.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(s.selected.label.uppercase(), color = s.selected.color(), fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
             Text(
                 when (s.status) {
                     Status.LIVE -> cur?.let { String.format(Locale.ROOT, "%.1f", it) } ?: "—"
@@ -243,7 +305,7 @@ private fun Hero(s: ThermState) = Card(Modifier.fillMaxWidth()) {
             Text(
                 when (s.status) {
                     Status.LIVE -> t?.let { "Target ${formatTemp(it)}" } ?: "No target set"
-                    Status.SEARCHING -> "Searching for thermometer…"
+                    Status.SEARCHING -> if (s.selected.isIDigit) (linkText(s) ?: "Waiting for the iDigit…") else "Searching for thermometer…"
                     Status.NO_PROBE -> "Plug in the probe"
                     Status.STALE -> "Signal lost — move closer"
                     Status.STOPPED -> "Monitoring stopped"
@@ -259,7 +321,7 @@ private fun TargetCard(s: ThermState) = Card(Modifier.fillMaxWidth()) {
     var menu by remember { mutableStateOf(false) }
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Caps("Target")
+            Caps("Target · ${s.selected.label}")
             Spacer(Modifier.weight(1f))
             Text("Alarm", color = C.Muted, fontSize = 13.sp)
             Spacer(Modifier.width(8.dp))
@@ -348,20 +410,29 @@ private fun GraphCard(s: ThermState) = Card(Modifier.fillMaxWidth()) {
             }
         }
         Spacer(Modifier.height(8.dp))
-        val cal = s.calibration
-        val pts = s.history.filter { range == 0 || s.nowMillis - it.timeMillis <= range * 60_000L }
-            .map { it.timeMillis to (cal.gain * it.c + cal.offset) }
-        if (pts.size < 2) {
+        // One series per probe with data; the selected probe is drawn last (on top) with a fill.
+        val series = ProbeId.entries.mapNotNull { id ->
+            val pts = s.probe(id).history.filter { range == 0 || s.nowMillis - it.timeMillis <= range * 60_000L }
+                .map { it.timeMillis to (s.cal(id, it.c) ?: it.c) }
+            if (pts.size >= 2) id to pts else null
+        }.sortedBy { it.first == s.selected }
+        if (series.size > 1) Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            series.sortedBy { it.first.ordinal }.forEach { (id, _) ->
+                Text("● ${id.label}", color = id.color(), fontSize = 11.sp)
+            }
+        }
+        if (series.isEmpty()) {
             Box(Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) {
                 Text("Collecting data…", color = C.Faint)
             }
         } else {
             val target = s.target
-            var lo = pts.minOf { it.second }
-            var hi = pts.maxOf { it.second }
+            val all = series.flatMap { it.second }
+            var lo = all.minOf { it.second }
+            var hi = all.maxOf { it.second }
             if (target != null && target - hi < 15) hi = maxOf(hi, target)
             if (hi - lo < 4) { lo -= 2; hi += 2 }
-            val t0 = if (range == 0) pts.first().first else s.nowMillis - range * 60_000L
+            val t0 = if (range == 0) all.minOf { it.first } else s.nowMillis - range * 60_000L
             val t1 = s.nowMillis
             Row {
                 Column(Modifier.height(160.dp), verticalArrangement = Arrangement.SpaceBetween) {
@@ -376,16 +447,25 @@ private fun GraphCard(s: ThermState) = Card(Modifier.fillMaxWidth()) {
                         val gy = size.height * i / 3f
                         drawLine(C.Grid, Offset(0f, gy), Offset(size.width, gy), 1.dp.toPx())
                     }
-                    if (target != null && target in lo..hi) drawLine(C.Accent.copy(alpha = 0.6f),
+                    if (target != null && target in lo..hi) drawLine(C.Good.copy(alpha = 0.7f),
                         Offset(0f, y(target)), Offset(size.width, y(target)), 1.5.dp.toPx(),
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 10f)))
-                    val line = Path()
-                    pts.forEachIndexed { i, (t, c) -> if (i == 0) line.moveTo(x(t), y(c)) else line.lineTo(x(t), y(c)) }
-                    val area = Path().apply {
-                        addPath(line); lineTo(x(pts.last().first), size.height); lineTo(x(pts.first().first), size.height); close()
+                    val paths = series.map { (id, pts) ->
+                        val line = Path()
+                        pts.forEachIndexed { i, (t, c) -> if (i == 0) line.moveTo(x(t), y(c)) else line.lineTo(x(t), y(c)) }
+                        Triple(id, pts, line)
                     }
-                    drawPath(area, C.Accent.copy(alpha = 0.12f))
-                    drawPath(line, C.Accent, style = Stroke(2.5.dp.toPx(), cap = StrokeCap.Round))
+                    // fill of the selected probe first, so it never hides another probe's line
+                    paths.lastOrNull()?.takeIf { it.first == s.selected }?.let { (id, pts, line) ->
+                        val area = Path().apply {
+                            addPath(line); lineTo(x(pts.last().first), size.height); lineTo(x(pts.first().first), size.height); close()
+                        }
+                        drawPath(area, id.color().copy(alpha = 0.12f))
+                    }
+                    paths.forEach { (id, _, line) ->
+                        val top = id == s.selected
+                        drawPath(line, id.color(), style = Stroke((if (top) 2.5 else 1.6).dp.toPx(), cap = StrokeCap.Round))
+                    }
                 }
             }
         }

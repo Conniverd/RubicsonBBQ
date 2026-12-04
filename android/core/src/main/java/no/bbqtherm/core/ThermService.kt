@@ -42,6 +42,11 @@ abstract class ThermService : Service() {
     /** Watch uses a lower-power scan mode. */
     protected open val lowPowerScan = false
 
+    /** Connect to an iDigit A550 if one is around. Off on the watch: the iDigit takes only one
+     *  connection (and beeps on each), so the phone should own it. */
+    protected open val useIDigit = true
+    private var idigit: IDigitClient? = null
+
     /** Hook for the watch to attach an Ongoing Activity to the notification. */
     protected open fun decorate(builder: NotificationCompat.Builder, state: ThermState) {}
 
@@ -62,7 +67,8 @@ abstract class ThermService : Service() {
         super.onCreate()
         ThermRepository.init(this)
         createChannels()
-        scanner = ThermScanner(this, ThermRepository::onReading)
+        if (useIDigit && ThermScanner.hasConnectPermission(this)) idigit = IDigitClient(this, scope)
+        scanner = ThermScanner(this, ThermRepository::onReading, idigit?.let { c -> { d -> c.onSeen(d) } })
         ContextCompat.registerReceiver(this, btReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
             ContextCompat.RECEIVER_NOT_EXPORTED)
     }
@@ -84,7 +90,7 @@ abstract class ThermService : Service() {
             scope.launch { while (isActive) { ThermRepository.tick(); delay(1000) } }
             scope.launch {
                 // Update the ongoing notification only when what it shows changes.
-                ThermRepository.state.map { Triple(it.status, it.current, it.target) to it.last?.battery }
+                ThermRepository.state.map { st -> statusText(st) to st.battery(st.selected) }
                     .distinctUntilChanged()
                     .collectLatest { nm.notify(LIVE_NOTIFICATION_ID, buildLive(ThermRepository.state.value)) }
             }
@@ -119,6 +125,7 @@ abstract class ThermService : Service() {
 
     override fun onDestroy() {
         scanner.stop()
+        idigit?.stop()
         unregisterReceiver(btReceiver)
         scope.cancel()
         AlarmSound.stop()
@@ -152,22 +159,30 @@ abstract class ThermService : Service() {
         this, code, Intent(this, javaClass).setAction(action),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 
-    protected fun statusText(s: ThermState): String = when (s.status) {
-        Status.LIVE -> buildString {
-            append(formatTemp(s.current))
-            s.target?.let { append("  →  ").append(formatTemp(it)) }
+    /** Every live probe, e.g. "Rub 96.1° → 96 · iD1 54.0° · iD2 61.7°"; else the selected probe's status. */
+    protected fun statusText(s: ThermState): String {
+        val live = ProbeId.entries.mapNotNull { id ->
+            s.current(id)?.let { c ->
+                val short = if (s.probes.count { (pid, _) -> s.current(pid) != null } == 1) id.label else id.short
+                short + " " + String.format(Locale.ROOT, "%.1f°", c) +
+                    (s.probe(id).target?.let { t -> " → ${t.toInt()}" } ?: "")
+            }
         }
-        Status.SEARCHING -> s.error ?: "Searching for thermometer…"
-        Status.NO_PROBE -> "No probe plugged in"
-        Status.STALE -> "Signal lost"
-        Status.STOPPED -> "Stopped"
+        if (live.isNotEmpty()) return live.joinToString(" · ")
+        return when (s.status) {
+            Status.LIVE -> formatTemp(s.current)
+            Status.SEARCHING -> s.error ?: "Searching for thermometers…"
+            Status.NO_PROBE -> "No probe plugged in"
+            Status.STALE -> "Signal lost"
+            Status.STOPPED -> "Stopped"
+        }
     }
 
     private fun buildLive(s: ThermState): Notification {
         val detail = buildList {
-            s.etaMinutes?.let { add("ETA ${it.toInt()} min") }
+            s.etaMinutes?.let { add("${s.selected.label} ETA ${it.toInt()} min") }
             s.ratePerMin?.let { add(String.format(Locale.ROOT, "%+.1f°/min", Math.round(it * 10) / 10.0 + 0.0)) }
-            s.last?.let { add("battery ${it.battery}%") }
+            s.battery(s.selected)?.let { add("battery $it%") }
         }.joinToString(" · ")
         val b = NotificationCompat.Builder(this, CH_LIVE)
             .setSmallIcon(R.drawable.ic_stat_thermo)
@@ -187,8 +202,8 @@ abstract class ThermService : Service() {
     private fun buildAlarm(s: ThermState): Notification =
         NotificationCompat.Builder(this, CH_ALARM)
             .setSmallIcon(R.drawable.ic_stat_thermo)
-            .setContentTitle("Target reached: ${formatTemp(s.current)}")
-            .setContentText("Target ${formatTemp(s.target)}")
+            .setContentTitle("Target reached: " + s.ringing.joinToString(", ") { "${it.label} ${formatTemp(s.current(it))}" })
+            .setContentText(s.ringing.joinToString(", ") { "${it.label} target ${formatTemp(s.probe(it).target)}" })
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
