@@ -94,6 +94,15 @@ abstract class ThermService : Service() {
                     .distinctUntilChanged()
                     .collectLatest { nm.notify(LIVE_NOTIFICATION_ID, buildLive(ThermRepository.state.value)) }
             }
+            idigit?.let { client ->
+                scope.launch {
+                    // Follow the "iDigit" switch: off disconnects at once and leaves it for another device.
+                    ThermRepository.state.map { it.idigitEnabled }.distinctUntilChanged().collect { on ->
+                        client.setEnabled(on)
+                        ThermRepository.setIDigitStatus(if (on) LinkStatus.SEARCHING else LinkStatus.OFF)
+                    }
+                }
+            }
             scope.launch {
                 // The chosen alarm sound loops on the alarm stream until silenced.
                 ThermRepository.state.map { it.alarmActive to it.alarmTone }.distinctUntilChanged()
@@ -164,24 +173,25 @@ abstract class ThermService : Service() {
         val live = ProbeId.entries.mapNotNull { id ->
             s.current(id)?.let { c ->
                 val short = if (s.probes.count { (pid, _) -> s.current(pid) != null } == 1) id.label else id.short
-                short + " " + String.format(Locale.ROOT, "%.1f°", c) +
-                    (s.probe(id).target?.let { t -> " → ${t.toInt()}" } ?: "")
+                short + " " + s.fmt(c, withUnit = false) +
+                    (s.probe(id).target?.let { t -> " → ${s.targetText(t)}" } ?: "")
             }
         }
         if (live.isNotEmpty()) return live.joinToString(" · ")
         return when (s.status) {
-            Status.LIVE -> formatTemp(s.current)
+            Status.LIVE -> s.fmt(s.current)
             Status.SEARCHING -> s.error ?: "Searching for thermometers…"
             Status.NO_PROBE -> "No probe plugged in"
             Status.STALE -> "Signal lost"
             Status.STOPPED -> "Stopped"
+            Status.OFF -> if (s.visible.isEmpty()) "No thermometer turned on" else "Turned off"
         }
     }
 
     private fun buildLive(s: ThermState): Notification {
         val detail = buildList {
             s.etaMinutes?.let { add("${s.selected.label} ETA ${it.toInt()} min") }
-            s.ratePerMin?.let { add(String.format(Locale.ROOT, "%+.1f°/min", Math.round(it * 10) / 10.0 + 0.0)) }
+            s.ratePerMin?.let { add(String.format(Locale.ROOT, "%+.1f°/min", Math.round(s.dispDelta(it) * 10) / 10.0 + 0.0)) }
             s.battery(s.selected)?.let { add("battery $it%") }
         }.joinToString(" · ")
         val b = NotificationCompat.Builder(this, CH_LIVE)
@@ -202,8 +212,8 @@ abstract class ThermService : Service() {
     private fun buildAlarm(s: ThermState): Notification =
         NotificationCompat.Builder(this, CH_ALARM)
             .setSmallIcon(R.drawable.ic_stat_thermo)
-            .setContentTitle("Target reached: " + s.ringing.joinToString(", ") { "${it.label} ${formatTemp(s.current(it))}" })
-            .setContentText(s.ringing.joinToString(", ") { "${it.label} target ${formatTemp(s.probe(it).target)}" })
+            .setContentTitle("Target reached: " + s.ringing.joinToString(", ") { "${it.label} ${s.fmt(s.current(it))}" })
+            .setContentText(s.ringing.joinToString(", ") { "${it.label} target ${s.targetText(s.probe(it).target)}${s.unit}" })
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)

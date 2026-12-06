@@ -18,4 +18,5 @@ dependencies {
     api("androidx.core:core-ktx:1.15.0")
     api("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")  // the real org.json for CalibrationFileTest (Android stubs it)
 }

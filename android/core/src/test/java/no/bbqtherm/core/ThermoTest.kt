@@ -38,7 +38,7 @@ class ThermoTest {
     @Test
     fun calibrationMatchesWindowsApp() {
         // gain 1.01705, offset -0.23: raw 75.2 -> 76.3 (session CSV row 18:24:34)
-        assertEquals(76.3, Calibration(1.01705, -0.23).apply(75.2)!!, 1e-9)
+        assertEquals(76.25, Calibration(1.01705, -0.23).apply(75.2)!!, 1e-9)  // shown as 76.3
     }
 
     @Test

@@ -50,7 +50,6 @@ import no.bbqtherm.core.ThermRepository
 import no.bbqtherm.core.ThermScanner
 import no.bbqtherm.core.ThermService
 import no.bbqtherm.core.ThermState
-import no.bbqtherm.core.formatTemp
 import kotlin.math.roundToInt
 
 private val Accent = Color(0xFFFF7A2F)
@@ -127,7 +126,7 @@ fun WearApp(denied: Boolean, onStart: () -> Unit, onStop: () -> Unit) {
                 }
                 item {
                     Text(
-                        "Max ${formatTemp(s.calSessionMax)}   Min ${formatTemp(s.calSessionMin)}",
+                        "Max ${s.fmt(s.calSessionMax)}   Min ${s.fmt(s.calSessionMin)}",
                         color = Muted, fontSize = 12.sp,
                     )
                 }
@@ -175,7 +174,7 @@ private fun Hero(s: ThermState) {
         )
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
-                if (s.status == Status.LIVE && cur != null) String.format(Locale.ROOT, "%.1f°", cur) else "—",
+                if (s.status == Status.LIVE && cur != null) s.fmt(cur, withUnit = false) else "—",
                 fontSize = 38.sp, fontWeight = FontWeight.SemiBold,
             )
             Text(subtitle(s), color = statusColor(s), fontSize = 12.sp, textAlign = TextAlign.Center)
@@ -185,11 +184,12 @@ private fun Hero(s: ThermState) {
 
 private fun subtitle(s: ThermState): String = when (s.status) {
     Status.LIVE -> s.etaMinutes?.let { "ETA ${it.roundToInt()} min" }
-        ?: s.ratePerMin?.let { String.format(Locale.ROOT, "%+.1f°/min", Math.round(it * 10) / 10.0 + 0.0) } ?: "Live"
+        ?: s.ratePerMin?.let { String.format(Locale.ROOT, "%+.1f°/min", Math.round(s.dispDelta(it) * 10) / 10.0 + 0.0) } ?: "Live"
     Status.SEARCHING -> "Searching…"
     Status.NO_PROBE -> "No probe"
     Status.STALE -> "Signal lost"
     Status.STOPPED -> "Stopped"
+    Status.OFF -> "Turned off"
 }
 
 private fun statusColor(s: ThermState) = when (s.status) {
@@ -202,17 +202,23 @@ private fun statusColor(s: ThermState) = when (s.status) {
 @Composable
 private fun TargetRow(s: ThermState) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-        CompactButton(onClick = { ThermRepository.setTarget(((s.target ?: 60.0) - 1).coerceAtLeast(0.0)) },
+        CompactButton(onClick = { ThermRepository.setTarget(stepTarget(s, -1)) },
             colors = ButtonDefaults.secondaryButtonColors()) { Text("−") }
         Spacer(Modifier.width(8.dp))
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text("TARGET", color = Muted, fontSize = 9.sp)
-            Text(s.target?.let { "${it.roundToInt()}°C" } ?: "Off", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            Text(s.target?.let { "${s.targetText(it)}${s.unit}" } ?: "Off", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
         }
         Spacer(Modifier.width(8.dp))
-        CompactButton(onClick = { ThermRepository.setTarget(((s.target ?: 60.0) + 1).coerceAtMost(300.0)) },
+        CompactButton(onClick = { ThermRepository.setTarget(stepTarget(s, 1)) },
             colors = ButtonDefaults.secondaryButtonColors()) { Text("+") }
     }
+}
+
+/** One degree up or down in the display unit; returns degC. */
+private fun stepTarget(s: ThermState, delta: Int): Double {
+    val shown = s.disp(s.target ?: 60.0)!!.roundToInt() + delta
+    return s.fromDisp(shown.toDouble()).coerceIn(0.0, 300.0)
 }
 
 @Composable

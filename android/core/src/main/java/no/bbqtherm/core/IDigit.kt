@@ -113,8 +113,11 @@ class IDigitClient(private val context: Context, private val scope: CoroutineSco
             } catch (e: Exception) {
                 Log.w(TAG, "iDigit session ended: $e")
             } finally {
-                closeGatt()
-                if (!stopped) ThermRepository.setIDigitStatus(LinkStatus.LOST)
+                // stop() has already closed this session's connection; don't touch a newer one
+                if (job === coroutineContext[Job]) {
+                    closeGatt()
+                    if (!stopped) ThermRepository.setIDigitStatus(LinkStatus.LOST)
+                }
             }
         }
     }
@@ -123,6 +126,16 @@ class IDigitClient(private val context: Context, private val scope: CoroutineSco
         stopped = true
         job?.cancel()
         closeGatt()
+    }
+
+    /** On: connect when the iDigit is next seen. Off: disconnect now and leave it alone. */
+    fun setEnabled(on: Boolean) {
+        if (on) {
+            stopped = false
+            lastAttempt = 0L
+        } else {
+            stop()
+        }
     }
 
     private fun closeGatt() {

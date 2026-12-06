@@ -62,10 +62,15 @@ data class Reading(
     val minimum: Double?,
 )
 
-/** corrected = gain * probe + offset (same model as the Windows app). */
+/** corrected = gain * probe + offset, in degC (same model as the Windows app). */
 data class Calibration(val gain: Double = 1.0, val offset: Double = 0.0) {
-    fun apply(c: Double?): Double? = c?.let { Math.round((gain * it + offset) * 10) / 10.0 + 0.0 }
+    fun apply(c: Double?): Double? = c?.let { Math.round((gain * it + offset) * 100) / 100.0 + 0.0 }
     val isIdentity get() = gain == 1.0 && offset == 0.0
+
+    companion object {
+        val GAIN_RANGE = 0.8..1.25
+        const val OFFSET_LIMIT_C = 25.0
+    }
 }
 
 fun formatTemp(c: Double?, unit: String = "°C"): String = if (c == null) "—" else String.format(Locale.ROOT, "%.1f%s", c, unit)

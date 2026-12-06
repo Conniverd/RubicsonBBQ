@@ -64,7 +64,6 @@ import no.bbqtherm.core.ProbeId
 import no.bbqtherm.core.Status
 import no.bbqtherm.core.ThermRepository
 import no.bbqtherm.core.ThermState
-import no.bbqtherm.core.formatTemp
 import kotlin.math.roundToInt
 
 // Same palette as the Windows app (theme.py).
@@ -96,56 +95,58 @@ fun PhoneApp(
     onStop: () -> Unit,
     onOpenBluetoothSettings: () -> Unit,
     onOpenAppSettings: () -> Unit,
+    onExportCalibration: () -> Unit,
+    onImportCalibration: () -> Unit,
 ) {
     val s by ThermRepository.state.collectAsStateWithLifecycle()
-    var showCal by remember { mutableStateOf(false) }
+    var calFor by remember { mutableStateOf<ProbeId?>(null) }
+    var showSettings by remember { mutableStateOf(false) }
     MaterialTheme(colorScheme = darkColorScheme(primary = C.Accent, background = C.Bg, surface = C.Card)) {
         Column(
             Modifier.fillMaxSize().background(C.Bg).safeDrawingPadding()
                 .verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Header(s)
+            Header(s) { showSettings = true }
             when {
+                s.visible.isEmpty() -> Notice("No thermometer is turned on.", "Settings") { showSettings = true }
                 permissionsDenied -> Notice("Bluetooth permission is needed to hear the thermometer.",
                     "Open settings", onOpenAppSettings)
                 s.error == "Bluetooth is off" -> Notice("Bluetooth is off.", "Bluetooth settings", onOpenBluetoothSettings)
                 s.error != null -> Notice(s.error!!, "Retry", onStart)
             }
             if (s.alarmActive) AlarmBanner(s)
-            ProbeCards(s)
+            if (s.visible.size >= 2) ProbeCards(s)
             Hero(s)
             TargetCard(s)
             val rub = s.selected == ProbeId.RUB
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Tile("Session max", formatTemp(s.calSessionMax),
-                    if (rub) "Since power-on: ${formatTemp(s.deviceMax)}" else null,
+                Tile("Session max", s.fmt(s.calSessionMax),
+                    if (rub) "Since power-on: ${s.fmt(s.deviceMax)}" else null,
                     highlight = rub && beyond(s.deviceMax, s.calSessionMax, up = true), modifier = Modifier.weight(1f))
-                Tile("Session min", formatTemp(s.calSessionMin),
-                    if (rub) "Since power-on: ${formatTemp(s.deviceMin)}" else null,
+                Tile("Session min", s.fmt(s.calSessionMin),
+                    if (rub) "Since power-on: ${s.fmt(s.deviceMin)}" else null,
                     highlight = rub && beyond(s.deviceMin, s.calSessionMin, up = false), modifier = Modifier.weight(1f))
             }
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Tile("Rate", s.ratePerMin?.let { String.format(Locale.ROOT, "%+.1f°/min", Math.round(it * 10) / 10.0 + 0.0) } ?: "—", null,
+                Tile("Rate", s.ratePerMin?.let { String.format(Locale.ROOT, "%+.1f°/min", Math.round(s.dispDelta(it) * 10) / 10.0 + 0.0) } ?: "—", null,
                     modifier = Modifier.weight(1f))
                 Tile("ETA", s.etaMinutes?.let { eta(it) } ?: if (s.target != null && (s.current ?: -999.0) >= s.target!!) "Done" else "—",
                     null, modifier = Modifier.weight(1f))
             }
             GraphCard(s)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = { showCal = true }) { Text("Calibrate") }
+                OutlinedButton(onClick = { calFor = s.selected }) { Text("Calibrate") }
                 OutlinedButton(onClick = ThermRepository::resetSession) { Text("Reset min/max") }
                 Spacer(Modifier.weight(1f))
                 if (s.running) TextButton(onClick = onStop) { Text("Stop", color = C.Muted) }
                 else Button(onClick = onStart) { Text("Start") }
             }
-            Text(
-                if (s.calibration.isIdentity) "Rubicson not calibrated"
-                else String.format(Locale.ROOT, "Rubicson calibration: ×%.4f %+.2f°C", s.calibration.gain, s.calibration.offset),
-                color = C.Faint, fontSize = 12.sp,
-            )
+            Text("${s.selected.label}: ${calText(s, s.selected)}", color = C.Faint, fontSize = 12.sp)
         }
-        if (showCal) CalibrationDialog(s) { showCal = false }
+        calFor?.let { id -> CalibrationDialog(s, id) { calFor = null } }
+        if (showSettings) SettingsDialog(s, onCalibrate = { calFor = it }, onExport = onExportCalibration,
+            onImport = onImportCalibration) { showSettings = false }
     }
 }
 
@@ -175,18 +176,19 @@ private fun linkText(s: ThermState): String? = when (s.idigit) {
 }
 
 @Composable
-private fun Header(s: ThermState) {
+private fun Header(s: ThermState, onSettings: () -> Unit) {
     val (label, color) = when (s.status) {
         Status.LIVE -> "Live" to C.Good
         Status.SEARCHING -> "Searching" to C.Warn
         Status.NO_PROBE -> "No probe" to C.Warn
         Status.STALE -> "Signal lost" to C.Alarm
         Status.STOPPED -> "Stopped" to C.Faint
+        Status.OFF -> "Off" to C.Faint
     }
     val devices = buildList {
-        add(if (s.last != null) "Rubicson" else "Rubicson (searching)")
-        add(if (s.idigit == LinkStatus.CONNECTED) "iDigit" else "iDigit (${s.idigit.name.lowercase()})")
-    }.joinToString(" · ")
+        if (s.rubicsonEnabled) add(if (s.last != null) "Rubicson" else "Rubicson (searching)")
+        if (s.idigitEnabled) add(if (s.idigit == LinkStatus.CONNECTED) "iDigit" else "iDigit (${s.idigit.name.lowercase()})")
+    }.joinToString(" · ").ifEmpty { "No thermometer turned on" }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("BBQ Thermometer", color = C.Fg, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
@@ -205,6 +207,8 @@ private fun Header(s: ThermState) {
             Spacer(Modifier.width(6.dp))
             Text(label, color = C.Fg, fontSize = 12.sp)
         }
+        Spacer(Modifier.width(4.dp))
+        TextButton(onClick = onSettings) { Text("⚙", color = C.Muted, fontSize = 22.sp) }
     }
 }
 
@@ -222,7 +226,7 @@ private fun AlarmBanner(s: ThermState) {
         Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(C.Alarm).padding(16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("Target reached — " + s.ringing.joinToString(", ") { "${it.label} ${formatTemp(s.current(it))}" },
+        Text("Target reached — " + s.ringing.joinToString(", ") { "${it.label} ${s.fmt(s.current(it))}" },
             color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
         Button(onClick = ThermRepository::silence,
             colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = C.Alarm)) { Text("Silence") }
@@ -231,22 +235,97 @@ private fun AlarmBanner(s: ThermState) {
 
 private fun ProbeId.color() = Color(argb)
 
+@Composable
+private fun AccentSwitch(checked: Boolean, onChange: (Boolean) -> Unit) =
+    Switch(checked = checked, onCheckedChange = onChange,
+        colors = SwitchDefaults.colors(checkedTrackColor = C.Accent, checkedThumbColor = Color.White,
+            uncheckedThumbColor = C.Muted, uncheckedTrackColor = C.CardHi, uncheckedBorderColor = C.Border))
+
+private fun calText(s: ThermState, id: ProbeId): String {
+    val c = s.calOf(id)
+    return when {
+        c.isIdentity -> "not calibrated"
+        c.gain == 1.0 -> String.format(Locale.ROOT, "offset %+.1f%s", s.dispDelta(c.offset), s.unit)
+        else -> String.format(Locale.ROOT, "×%.4f %+.2f°C", c.gain, c.offset)
+    }
+}
+
+/** Thermometers on/off, °C/°F, and calibration per probe (with import/export, shared with the Windows app). */
+@Composable
+private fun SettingsDialog(
+    s: ThermState, onCalibrate: (ProbeId) -> Unit, onExport: () -> Unit, onImport: () -> Unit, onDismiss: () -> Unit,
+) = AlertDialog(
+    onDismissRequest = onDismiss,
+    containerColor = C.Card,
+    title = { Text("Settings", color = C.Fg) },
+    text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Caps("Thermometers")
+            DeviceRow("Rubicson Smart BBQ", "One probe", s.rubicsonEnabled, ThermRepository::setRubicsonEnabled)
+            DeviceRow("iDigit A550", "Two probes. One connection at a time: turn off to let another phone or the PC use it",
+                s.idigitEnabled, ThermRepository::setIDigitEnabled)
+            if (s.visible.isEmpty()) Text("Both are off: nothing will be shown.", color = C.Warn, fontSize = 12.sp)
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Caps("Temperature unit")
+                Spacer(Modifier.weight(1f))
+                listOf(false to "°C", true to "°F").forEach { (f, label) ->
+                    Text(label, color = if (s.fahrenheit == f) C.Fg else C.Muted, fontSize = 15.sp,
+                        modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                            .background(if (s.fahrenheit == f) C.CardHi else Color.Transparent)
+                            .clickable { ThermRepository.setFahrenheit(f) }.padding(horizontal = 14.dp, vertical = 6.dp))
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Caps("Calibration (per probe)")
+            ProbeId.entries.forEach { id ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(id.label, color = id.color(), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text(calText(s, id), color = C.Muted, fontSize = 12.sp)
+                    }
+                    TextButton(onClick = { onCalibrate(id) }) { Text("Calibrate") }
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onExport) { Text("Export") }
+                OutlinedButton(onClick = onImport) { Text("Import") }
+            }
+            Text("The file works with the Windows app too.", color = C.Faint, fontSize = 12.sp)
+        }
+    },
+    confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
+)
+
+@Composable
+private fun DeviceRow(name: String, note: String, on: Boolean, onChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(name, color = C.Fg, fontSize = 14.sp)
+            Text(note, color = C.Muted, fontSize = 12.sp)
+        }
+        Spacer(Modifier.width(8.dp))
+        AccentSwitch(on, onChange)
+    }
+}
+
 /** One small card per probe; tap to show that probe in the ring, tiles and target box. */
 @Composable
 private fun ProbeCards(s: ThermState) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        ProbeId.entries.forEach { id ->
+        s.visible.forEach { id ->
             val p = s.probe(id)
             val sel = id == s.selected
             val cur = s.current(id)
             val sub = when {
                 p.alarmActive -> "ALARM"
+                s.status(id) == Status.OFF -> "turned off"
                 id.isIDigit && s.idigit != LinkStatus.CONNECTED && cur == null -> linkText(s) ?: "stopped"
                 s.status(id) == Status.NO_PROBE -> "no probe"
                 s.status(id) == Status.STALE -> "signal lost"
                 s.status(id) == Status.SEARCHING -> if (s.running) "searching…" else "stopped"
                 p.target != null -> {
-                    val t = p.target!!.roundToInt()
+                    val t = s.targetText(p.target)
                     s.etaMinutes(id)?.let { "→ $t° · ${eta(it)}" } ?: "→ $t°"
                 }
                 else -> "no target"
@@ -262,7 +341,7 @@ private fun ProbeCards(s: ThermState) {
                     Text(id.label.uppercase(), color = C.Muted, fontSize = 10.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 1)
                 }
-                Text(cur?.let { String.format(Locale.ROOT, "%.1f°", it) } ?: "—",
+                Text(cur?.let { s.fmt(it, withUnit = false) } ?: "—",
                     color = if (cur == null) C.Faint else if (p.alarmActive) C.Alarm else C.Fg,
                     fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
                 Text(sub, color = if (p.alarmActive) C.Alarm else C.Muted, fontSize = 11.sp, maxLines = 1)
@@ -295,20 +374,21 @@ private fun Hero(s: ThermState) = Card(Modifier.fillMaxWidth()) {
                 fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
             Text(
                 when (s.status) {
-                    Status.LIVE -> cur?.let { String.format(Locale.ROOT, "%.1f", it) } ?: "—"
+                    Status.LIVE -> s.disp(cur)?.let { String.format(Locale.ROOT, "%.1f", it) } ?: "—"
                     else -> "—"
                 },
                 color = C.Fg, fontSize = 60.sp, fontWeight = FontWeight.SemiBold,
             )
-            Text("°C", color = C.Muted, fontSize = 18.sp)
+            Text(s.unit, color = C.Muted, fontSize = 18.sp)
             Spacer(Modifier.height(6.dp))
             Text(
                 when (s.status) {
-                    Status.LIVE -> t?.let { "Target ${formatTemp(it)}" } ?: "No target set"
+                    Status.LIVE -> t?.let { "Target ${s.targetText(it)}${s.unit}" } ?: "No target set"
                     Status.SEARCHING -> if (s.selected.isIDigit) (linkText(s) ?: "Waiting for the iDigit…") else "Searching for thermometer…"
                     Status.NO_PROBE -> "Plug in the probe"
                     Status.STALE -> "Signal lost — move closer"
                     Status.STOPPED -> "Monitoring stopped"
+                    Status.OFF -> "Turned off in Settings (⚙)"
                 },
                 color = C.Muted, fontSize = 13.sp,
             )
@@ -329,16 +409,16 @@ private fun TargetCard(s: ThermState) = Card(Modifier.fillMaxWidth()) {
                 colors = SwitchDefaults.colors(checkedTrackColor = C.Accent, checkedThumbColor = Color.White, uncheckedThumbColor = C.Muted, uncheckedTrackColor = C.CardHi, uncheckedBorderColor = C.Border))
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            StepButton("−") { ThermRepository.setTarget(((s.target ?: 60.0) - 1).coerceAtLeast(0.0)) }
-            Text(s.target?.let { "${it.roundToInt()}°C" } ?: "Off", color = C.Fg, fontSize = 30.sp,
+            StepButton("−") { ThermRepository.setTarget(stepTarget(s, -1)) }
+            Text(s.target?.let { "${s.targetText(it)}${s.unit}" } ?: "Off", color = C.Fg, fontSize = 30.sp,
                 fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 16.dp))
-            StepButton("+") { ThermRepository.setTarget(((s.target ?: 60.0) + 1).coerceAtMost(300.0)) }
+            StepButton("+") { ThermRepository.setTarget(stepTarget(s, 1)) }
             Spacer(Modifier.weight(1f))
             Box {
                 OutlinedButton(onClick = { menu = true }) { Text("Presets") }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     PRESETS.forEach { (name, c) ->
-                        DropdownMenuItem(text = { Text("$name  ${c.roundToInt()}°C") },
+                        DropdownMenuItem(text = { Text("$name  ${s.targetText(c)}${s.unit}") },
                             onClick = { ThermRepository.setTarget(c); menu = false })
                     }
                     DropdownMenuItem(text = { Text("Clear target") }, onClick = { ThermRepository.setTarget(null); menu = false })
@@ -411,9 +491,9 @@ private fun GraphCard(s: ThermState) = Card(Modifier.fillMaxWidth()) {
         }
         Spacer(Modifier.height(8.dp))
         // One series per probe with data; the selected probe is drawn last (on top) with a fill.
-        val series = ProbeId.entries.mapNotNull { id ->
+        val series = s.visible.mapNotNull { id ->
             val pts = s.probe(id).history.filter { range == 0 || s.nowMillis - it.timeMillis <= range * 60_000L }
-                .map { it.timeMillis to (s.cal(id, it.c) ?: it.c) }
+                .map { it.timeMillis to (s.disp(s.cal(id, it.c)) ?: it.c) }
             if (pts.size >= 2) id to pts else null
         }.sortedBy { it.first == s.selected }
         if (series.size > 1) Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -426,7 +506,7 @@ private fun GraphCard(s: ThermState) = Card(Modifier.fillMaxWidth()) {
                 Text("Collecting data…", color = C.Faint)
             }
         } else {
-            val target = s.target
+            val target = s.disp(s.target)
             val all = series.flatMap { it.second }
             var lo = all.minOf { it.second }
             var hi = all.maxOf { it.second }
@@ -472,34 +552,45 @@ private fun GraphCard(s: ThermState) = Card(Modifier.fillMaxWidth()) {
     }
 }
 
+/** One degree up or down in the display unit; returns degC. */
+private fun stepTarget(s: ThermState, delta: Int): Double {
+    val shown = (s.disp(s.target ?: 60.0) ?: 60.0).roundToInt() + delta
+    return s.fromDisp(shown.toDouble()).coerceIn(0.0, 300.0)
+}
+
+/** Calibration of one probe. Reference and offset are entered in the display unit, kept in degC. */
 @Composable
-private fun CalibrationDialog(s: ThermState, onDismiss: () -> Unit) {
-    val raw = s.last?.current
+private fun CalibrationDialog(s: ThermState, id: ProbeId, onDismiss: () -> Unit) {
+    val cal = s.calOf(id)
+    val raw = if (s.status(id) == Status.LIVE) s.probe(id).value else null
     var ref by remember { mutableStateOf("") }
-    var gain by remember { mutableStateOf(String.format(Locale.ROOT, "%.5f", s.calibration.gain)) }
-    var offset by remember { mutableStateOf(String.format(Locale.ROOT, "%.2f", s.calibration.offset)) }
+    var gain by remember(id) { mutableStateOf(String.format(Locale.ROOT, "%.5f", cal.gain)) }
+    var offset by remember(id) { mutableStateOf(String.format(Locale.ROOT, "%.2f", s.dispDelta(cal.offset))) }
     var msg by remember { mutableStateOf<String?>(null) }
     fun num(t: String) = t.replace(',', '.').trim().toDoubleOrNull()
+    fun offsetC(v: Double) = if (s.fahrenheit) v / 1.8 else v   // a difference: no +32
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = C.Card,
-        title = { Text("Calibrate", color = C.Fg) },
+        title = { Text("Calibrate ${id.label}", color = id.color()) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Probe reads ${formatTemp(raw)} uncalibrated, ${formatTemp(s.calibration.apply(raw))} calibrated.",
+                Text(if (raw == null) "No live reading from ${id.label} right now."
+                    else "Probe reads ${s.fmt(raw)} uncalibrated, ${s.fmt(cal.apply(raw))} calibrated.",
                     color = C.Muted, fontSize = 13.sp)
                 Caps("Quick: match a reference thermometer")
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(ref, { ref = it }, label = { Text("Reference °C") }, singleLine = true,
+                    OutlinedTextField(ref, { ref = it }, label = { Text("Reference ${s.unit}") }, singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f))
                     Spacer(Modifier.width(8.dp))
                     Button(onClick = {
                         val r = num(ref)
                         if (r == null || raw == null) msg = "Need a live probe reading and a reference value."
                         else {
-                            val c = Calibration(s.calibration.gain, r - s.calibration.gain * raw)
-                            ThermRepository.setCalibration(c)
-                            offset = String.format(Locale.ROOT, "%.2f", c.offset); msg = "Offset set to ${offset}°C."
+                            val c = Calibration(cal.gain, s.fromDisp(r) - cal.gain * raw)
+                            ThermRepository.setCalibration(id, c)
+                            offset = String.format(Locale.ROOT, "%.2f", s.dispDelta(c.offset))
+                            msg = "Offset set to $offset${s.unit}."
                         }
                     }) { Text("Apply") }
                 }
@@ -507,10 +598,10 @@ private fun CalibrationDialog(s: ThermState, onDismiss: () -> Unit) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(gain, { gain = it }, label = { Text("Gain") }, singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f))
-                    OutlinedTextField(offset, { offset = it }, label = { Text("Offset °C") }, singleLine = true,
+                    OutlinedTextField(offset, { offset = it }, label = { Text("Offset ${s.unit}") }, singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f))
                 }
-                Text("Tip: the Windows app's two-point (ice + boiling) calibration gives a gain and offset you can copy here.",
+                Text("Tip: the Windows app's two-point (ice + boiling) calibration can be exported there and imported in Settings.",
                     color = C.Faint, fontSize = 12.sp)
                 msg?.let { Text(it, color = C.Accent, fontSize = 13.sp) }
             }
@@ -518,13 +609,13 @@ private fun CalibrationDialog(s: ThermState, onDismiss: () -> Unit) {
         confirmButton = {
             TextButton(onClick = {
                 val g = num(gain); val o = num(offset)
-                if (g == null || o == null || g !in 0.8..1.25) msg = "Gain must be 0.8–1.25 and both must be numbers."
-                else { ThermRepository.setCalibration(Calibration(g, o)); onDismiss() }
+                if (g == null || o == null || g !in Calibration.GAIN_RANGE) msg = "Gain must be 0.8–1.25 and both must be numbers."
+                else { ThermRepository.setCalibration(id, Calibration(g, offsetC(o))); onDismiss() }
             }) { Text("Save") }
         },
         dismissButton = {
             Row {
-                TextButton(onClick = { ThermRepository.setCalibration(Calibration()); onDismiss() }) {
+                TextButton(onClick = { ThermRepository.setCalibration(id, Calibration()); onDismiss() }) {
                     Text("Reset", color = C.Muted)
                 }
                 TextButton(onClick = onDismiss) { Text("Close", color = C.Muted) }

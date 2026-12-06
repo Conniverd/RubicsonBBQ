@@ -6,7 +6,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
-enum class Status { STOPPED, SEARCHING, LIVE, NO_PROBE, STALE }
+/** OFF: a probe of a thermometer that is turned off in Settings (it is hidden). */
+enum class Status { STOPPED, SEARCHING, LIVE, NO_PROBE, STALE, OFF }
 
 /** The three probes: the Rubicson's one, and the iDigit A550's two. Colours match the Windows app. */
 enum class ProbeId(val label: String, val short: String, val argb: Long) {
@@ -51,17 +52,26 @@ data class ThermState(
     val selected: ProbeId = ProbeId.RUB,
     val alarmEnabled: Boolean = true,
     val alarmTone: AlarmTone = AlarmTone.DEFAULT,
-    val calibration: Calibration = Calibration(),    // Rubicson only
+    val calibrations: Map<ProbeId, Calibration> = ProbeId.entries.associateWith { Calibration() },
+    val fahrenheit: Boolean = false,
     val error: String? = null,
     val idigit: LinkStatus = LinkStatus.OFF,
+    val rubicsonEnabled: Boolean = true,
+    val idigitEnabled: Boolean = true,
     val idigitBattery: Int? = null,
     val idigitAddress: String? = null,
 ) {
     fun probe(id: ProbeId): ProbeData = probes.getValue(id)
 
+    fun enabled(id: ProbeId) = if (id.isIDigit) idigitEnabled else rubicsonEnabled
+
+    /** Probes of the thermometers turned on in Settings: the only ones shown. */
+    val visible: List<ProbeId> get() = ProbeId.entries.filter { enabled(it) }
+
     fun status(id: ProbeId): Status {
         val p = probe(id)
         return when {
+            !enabled(id) -> Status.OFF
             !running -> Status.STOPPED
             p.lastMillis == null -> Status.SEARCHING
             nowMillis - p.lastMillis > STALE_MS -> Status.STALE
@@ -70,9 +80,20 @@ data class ThermState(
         }
     }
 
-    /** Display value: Rubicson calibration applied, iDigit as-is. */
-    fun cal(id: ProbeId, v: Double?): Double? =
-        if (id == ProbeId.RUB) calibration.apply(v) else v?.let { Math.round(it * 10) / 10.0 + 0.0 }
+    fun calOf(id: ProbeId): Calibration = calibrations[id] ?: Calibration()
+
+    /** Calibrated degC (each probe has its own calibration). */
+    fun cal(id: ProbeId, v: Double?): Double? = calOf(id).apply(v)
+
+    // ---- units: everything is kept in degC; these convert for display and typed input
+    val unit: String get() = if (fahrenheit) "°F" else "°C"
+    fun disp(c: Double?): Double? = c?.let { Math.round((if (fahrenheit) it * 1.8 + 32 else it) * 10) / 10.0 + 0.0 }
+    fun fromDisp(v: Double): Double = if (fahrenheit) (v - 32) / 1.8 else v
+    fun dispDelta(d: Double): Double = if (fahrenheit) d * 1.8 else d
+    fun fmt(c: Double?, withUnit: Boolean = true): String =
+        disp(c)?.let { String.format(java.util.Locale.ROOT, "%.1f%s", it, if (withUnit) unit else "°") } ?: "—"
+    /** A target in the display unit, whole degrees (200 °F is stored as 93.33 °C). */
+    fun targetText(c: Double?): String = disp(c)?.let { "${Math.round(it)}" } ?: "Off"
 
     /** Current display temperature, or null if unknown / stale. */
     fun current(id: ProbeId): Double? = if (status(id) == Status.LIVE) cal(id, probe(id).value) else null
@@ -85,7 +106,7 @@ data class ThermState(
         if (pts.size < 3) return null
         val span = pts.last().timeMillis - pts.first().timeMillis
         if (span < 30_000) return null
-        val gain = if (id == ProbeId.RUB) calibration.gain else 1.0
+        val gain = calOf(id).gain
         val xs = pts.map { (it.timeMillis - pts.first().timeMillis) / 60_000.0 }
         val ys = pts.map { gain * it.c }
         val mx = xs.average(); val my = ys.average()
@@ -116,8 +137,8 @@ data class ThermState(
     val calSessionMin: Double? get() = calSessionMin(selected)
 
     /** The Rubicson's own max/min since power-on. */
-    val deviceMax: Double? get() = calibration.apply(last?.maximum)
-    val deviceMin: Double? get() = calibration.apply(last?.minimum)
+    val deviceMax: Double? get() = calOf(ProbeId.RUB).apply(last?.maximum)
+    val deviceMin: Double? get() = calOf(ProbeId.RUB).apply(last?.minimum)
 
     /** Any probe ringing. */
     val alarmActive: Boolean get() = probes.values.any { it.alarmActive }
@@ -143,11 +164,17 @@ object ThermRepository {
             st.copy(
                 probes = st.probes.mapValues { (id, p) -> p.copy(target = s.target(id)) },
                 selected = s.selected,
-                alarmEnabled = s.alarmEnabled, alarmTone = s.alarmTone, calibration = s.calibration,
-                idigitAddress = s.idigitAddress,
-            )
+                alarmEnabled = s.alarmEnabled, alarmTone = s.alarmTone,
+                calibrations = ProbeId.entries.associateWith { s.calibration(it) },
+                fahrenheit = s.fahrenheit,
+                idigitAddress = s.idigitAddress, idigitEnabled = s.idigitEnabled, rubicsonEnabled = s.rubicsonEnabled,
+            ).reselect()
         }
     }
+
+    /** If the selected probe's thermometer is off, select the first one that is on. */
+    private fun ThermState.reselect(): ThermState =
+        if (enabled(selected) || visible.isEmpty()) this else copy(selected = visible.first())
 
     fun setRunning(running: Boolean, error: String? = null) = _state.update {
         val st = it.copy(running = running, error = error, nowMillis = System.currentTimeMillis())
@@ -162,6 +189,7 @@ object ThermRepository {
         copy(probes = probes.toMutableMap().apply { edit(id, f) })
 
     fun onReading(r: Reading) {
+        if (!_state.value.rubicsonEnabled) return
         val s = settings
         val pinned = s?.deviceAddress
         if (pinned == null) s?.deviceAddress = r.address else if (pinned != r.address) return
@@ -183,6 +211,38 @@ object ThermRepository {
     fun setIDigitStatus(status: LinkStatus, address: String? = null) {
         if (address != null && address != settings?.idigitAddress) settings?.idigitAddress = address
         _state.update { it.copy(idigit = status, idigitAddress = address ?: it.idigitAddress) }
+    }
+
+    /** Turn the iDigit connection on or off (the service follows this). Off clears its live values. */
+    fun setIDigitEnabled(on: Boolean) {
+        settings?.idigitEnabled = on
+        _state.update { st ->
+            var s2 = st.copy(idigitEnabled = on, idigit = if (on && st.running) LinkStatus.SEARCHING else LinkStatus.OFF)
+            for (id in listOf(ProbeId.ID1, ProbeId.ID2)) s2 = s2.withProbe(id) { it.forgetLive() }
+            s2.afterToggle(on, ProbeId.ID1)
+        }
+    }
+
+    /** Listen to the Rubicson or ignore it (hidden while off). */
+    fun setRubicsonEnabled(on: Boolean) {
+        settings?.rubicsonEnabled = on
+        _state.update { st ->
+            st.copy(rubicsonEnabled = on, last = null).withProbe(ProbeId.RUB) { it.forgetLive() }.afterToggle(on, ProbeId.RUB)
+        }
+    }
+
+    private fun ProbeData.forgetLive() = copy(value = null, lastMillis = null, alarmActive = false, silenced = false)
+
+    /** Turning on the only thermometer that is on selects it; turning one off moves the selection. */
+    private fun ThermState.afterToggle(on: Boolean, first: ProbeId): ThermState {
+        val st = if (on && visible.all { it.isIDigit == first.isIDigit }) copy(selected = first) else reselect()
+        settings?.selected = st.selected
+        return st
+    }
+
+    fun setFahrenheit(on: Boolean) {
+        settings?.fahrenheit = on
+        _state.update { it.copy(fahrenheit = on) }
     }
 
     /** Called about once a second so staleness and alarms update without new packets. */
@@ -228,9 +288,20 @@ object ThermRepository {
         st.copy(probes = st.probes.mapValues { (_, p) -> if (p.alarmActive) p.copy(alarmActive = false, silenced = true) else p })
     }
 
-    fun setCalibration(cal: Calibration) {
-        settings?.calibration = cal
-        _state.update { evaluateAlarms(it.copy(calibration = cal)) }
+    fun setCalibration(id: ProbeId, cal: Calibration) {
+        val c = Calibration(Math.round(cal.gain * 100000) / 100000.0, Math.round(cal.offset * 100) / 100.0 + 0.0)
+        settings?.setCalibration(id, c)
+        _state.update { evaluateAlarms(it.copy(calibrations = it.calibrations + (id to c))) }
+    }
+
+    /** The calibration file shared with the Windows app (see CalibrationFile). */
+    fun exportCalibration(): String = CalibrationFile.write(_state.value.calibrations)
+
+    /** Applies every probe found in the file; returns which. Throws IllegalArgumentException with a readable message. */
+    fun importCalibration(text: String): List<ProbeId> {
+        val cals = CalibrationFile.read(text)
+        cals.forEach { (id, c) -> setCalibration(id, c) }
+        return cals.keys.toList()
     }
 
     fun resetSession() = _state.update { st ->
