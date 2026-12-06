@@ -96,6 +96,8 @@ class IDigitWorker(threading.Thread):
         self.loop: asyncio.AbstractEventLoop | None = None
         self._wake: asyncio.Event | None = None
         self._last_ok = time.monotonic()
+        self._misses = 0                 # searches in a row that didn't find it (logged once, not every time)
+        self._missing_since: float | None = None
 
     # ---------------------------------------------------------------- control (any thread)
     def set_enabled(self, enabled: bool) -> None:
@@ -141,6 +143,8 @@ class IDigitWorker(threading.Thread):
                     self._log("idigit: no progress, abandoning the connection")
                     break
             if not task.done():
+                if not self.enabled:
+                    self._log("idigit: turned off, letting go of the thermometer")
                 task.cancel()
                 await asyncio.wait({task}, timeout=5)
             try:
@@ -154,9 +158,25 @@ class IDigitWorker(threading.Thread):
 
     async def _find(self):
         if self.address:
-            return await BleakScanner.find_device_by_address(self.address, timeout=15)
-        return await BleakScanner.find_device_by_filter(
-            lambda d, a: (a.local_name or d.name or "").startswith(NAME_PREFIX), timeout=15)
+            dev = await BleakScanner.find_device_by_address(self.address, timeout=15)
+        else:
+            dev = await BleakScanner.find_device_by_filter(
+                lambda d, a: (a.local_name or d.name or "").startswith(NAME_PREFIX), timeout=15)
+        if dev is None:
+            self._misses += 1
+            if self._misses == 1:
+                self._missing_since = time.monotonic()
+                self._log(f"idigit: not found ({self.address or 'no GS_ device'} isn't advertising: "
+                          "off, asleep, out of range, or connected to something else)")
+            elif self._misses % 60 == 0:  # roughly every 20 minutes
+                self._log(f"idigit: still not found after {self._minutes_missing()} min")
+        elif self._misses:
+            self._log(f"idigit: found again after {self._minutes_missing()} min ({self._misses} searches)")
+            self._misses = 0
+        return dev
+
+    def _minutes_missing(self) -> int:
+        return round((time.monotonic() - (self._missing_since or time.monotonic())) / 60)
 
     async def _session(self) -> None:
         self._status("searching" if not self.address else "connecting")
@@ -172,6 +192,7 @@ class IDigitWorker(threading.Thread):
             self._last_ok = time.monotonic()
             self._log(f"idigit: connected to {dev.address} ({dev.name})")
             self._status("connected")
+            since = time.monotonic()
             while self.enabled and not self._quit and c.is_connected:
                 for probe in range(PROBES):
                     await self._send(c, packet(0xA4, 0x05, probe, nonce))
@@ -185,6 +206,11 @@ class IDigitWorker(threading.Thread):
                     self._log("idigit: no replies, reconnecting")
                     return
                 await self._sleep(self.POLL_S)
+            held = f"after {(time.monotonic() - since) / 60:.0f} min"
+            if not c.is_connected:
+                self._log(f"idigit: connection lost {held} (the thermometer dropped it)")
+            else:
+                self._log(f"idigit: disconnecting {held} ({'turned off' if not self.enabled else 'app closing'})")
 
     async def _log_in(self, c: BleakClient, q: asyncio.Queue) -> int:
         await self._send(c, packet(0xA0, 0x04, 0x0F))

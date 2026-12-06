@@ -1511,4 +1511,10 @@ class Monitor(tk.Tk):
 
 
 if __name__ == "__main__":
-    Monitor().mainloop()
+    import single_instance
+
+    running: list[Monitor] = []
+    if not single_instance.claim(lambda: running and running[0].q.put(("tray", "show"))):
+        sys.exit(0)  # the copy already running shows its window instead
+    running.append(Monitor())
+    running[0].mainloop()
