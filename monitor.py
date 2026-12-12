@@ -43,6 +43,9 @@ STALE_AFTER_S = 30
 NEAR_TARGET_C = 5          # tray icon turns orange this close to the target
 RATE_WINDOW_S = 180        # rate of rise is fitted over this many seconds
 GRAPH_WINDOWS = {"10m": 600, "30m": 1800, "1h": 3600, "3h": 10800, "All": None}
+FULL_RES_S = 10800         # every reading is kept this long (the longest graph window short of All)
+THIN_S = 30                # older readings are thinned to one per this many seconds
+COMPACT_EVERY = 3600       # thin again after this many new readings (about an hour)
 
 PRESETS = [
     ("Beef, rare", 52), ("Beef, medium rare", 57), ("Beef, medium", 63), ("Beef, well done", 71),
@@ -211,6 +214,8 @@ class Probe:
     def __init__(self, key: str, name: str, color: str, device: str):
         self.key, self.name, self.color, self.device = key, name, color, device
         self.history: list[tuple[dt.datetime, float]] = []
+        self.ts: list[float] = []                # history's times as epoch seconds, for bisect
+        self._compacted_at = 0                   # len(history) after the last compaction
         self.sess_min: float | None = None
         self.sess_max: float | None = None
         self.sess_start = dt.datetime.now()
@@ -228,8 +233,32 @@ class Probe:
             return
         if not self.history or (t - self.history[-1][0]).total_seconds() >= 1:
             self.history.append((t, value))
+            self.ts.append(t.timestamp())
+            if len(self.history) - self._compacted_at >= COMPACT_EVERY:
+                self._compact()
         self.sess_min = value if self.sess_min is None else min(self.sess_min, value)
         self.sess_max = value if self.sess_max is None else max(self.sess_max, value)
+
+    def since(self, seconds: float, now: dt.datetime | None = None) -> list[tuple[dt.datetime, float]]:
+        """The readings of the last `seconds` (a binary search, not a scan of the whole history)."""
+        cutoff = (now or dt.datetime.now()).timestamp() - seconds
+        return self.history[bisect.bisect_left(self.ts, cutoff):]
+
+    def _compact(self) -> None:
+        """Thin readings older than FULL_RES_S to one per THIN_S, so a run of days stays small and fast.
+
+        The newest FULL_RES_S keep every reading (rate, stability and the 10m..3h graphs use those).
+        """
+        cut = bisect.bisect_left(self.ts, self.ts[-1] - FULL_RES_S)
+        kept: list[tuple[dt.datetime, float]] = []
+        last = -math.inf
+        for (t, v), s in zip(self.history[:cut], self.ts[:cut]):
+            if s - last >= THIN_S:
+                kept.append((t, v))
+                last = s
+        self.history = kept + self.history[cut:]
+        self.ts = [t.timestamp() for t, _ in kept] + self.ts[cut:]
+        self._compacted_at = len(self.history)
 
     def reset_session(self) -> None:
         self.sess_min = self.sess_max = self.value
@@ -676,7 +705,7 @@ class Monitor(tk.Tk):
         if not h or self._state(p) != "live":
             return False, None
         now = dt.datetime.now()
-        recent = [v for t, v in h if (now - t).total_seconds() <= STABLE_WINDOW_S]
+        recent = [v for _, v in p.since(STABLE_WINDOW_S, now)]
         span = (now - h[0][0]).total_seconds()
         if len(recent) < 2 or span < STABLE_WINDOW_S:
             return False, None
@@ -693,8 +722,7 @@ class Monitor(tk.Tk):
         p = p or self.sel
         if not p.history:
             return None
-        now = dt.datetime.now()
-        pts = [(t, v) for t, v in p.history if (now - t).total_seconds() <= RATE_WINDOW_S]
+        pts = p.since(RATE_WINDOW_S)
         if len(pts) < 5 or (pts[-1][0] - pts[0][0]).total_seconds() < 60:
             return None
         gain = self.cal_of(p)[0]
@@ -717,7 +745,6 @@ class Monitor(tk.Tk):
         self.rub.add(r.time, r.current if r.probe_connected else None)
         self._log_row(r.time)
         self._update_cal_win()
-        self._refresh()
 
     def _on_idigit(self, item: tuple) -> None:
         if item[1] == "status":
@@ -736,7 +763,6 @@ class Monitor(tk.Tk):
             p.add(dt.datetime.fromtimestamp(rd.time), rd.temp_c)
             self._log_row(dt.datetime.fromtimestamp(rd.time))
             self._update_cal_win()
-        self._refresh()
 
     def _update_cal_win(self) -> None:
         if self.cal_win is not None and self.cal_win.winfo_exists():
@@ -1170,7 +1196,10 @@ class Monitor(tk.Tk):
         self._update_tray()
 
     def _tick(self) -> None:
-        """Twice a second: staleness, alarm flash/beep, moving graph."""
+        """Twice a second: redraw (new readings, staleness, alarm flash/beep, moving graph).
+
+        Readings only update the data; redrawing for each one, several a second, was too much.
+        """
         self.flash_on = not self.flash_on
         if self.alarm_active and self.flash_on and not self.alarm_sound_on:
             self.bell()  # fallback when the sound file can't be played
@@ -1346,8 +1375,12 @@ class Monitor(tk.Tk):
 
         # one series per probe with data in the window; the selected probe is drawn on top
         series: list[tuple[Probe, list[tuple[dt.datetime, float]]]] = []
+        per_px = max(1, w - pad_l - pad_r)
         for p in self.visible_probes():
-            hist = p.history if span is None else [q for q in p.history if (now - q[0]).total_seconds() <= span]
+            hist = p.history if span is None else p.since(span, now)
+            if len(hist) > per_px:  # about one point per pixel, before the per-point conversion
+                k = math.ceil(len(hist) / per_px)
+                hist = hist[::k] + ([hist[-1]] if (len(hist) - 1) % k else [])
             pts = [(t, self.disp(self._pcal(p, v))) for t, v in hist]
             if len(pts) >= 2:
                 series.append((p, pts))
