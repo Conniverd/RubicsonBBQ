@@ -103,3 +103,8 @@ firmware. The original product is the "THERMSmart Bluetooth Thermo Sensor" (iOS 
 - `explore.py`: scans, dumps advertisement data, tries a GATT connection and dump.
 - `adv_watch.py`: logs every change in the advertisement payload.
 - `calibrate.py`: pairs typed display readings with raw values → `calibration.csv`.
+
+## License
+
+MIT, see [LICENSE](LICENSE). This covers the code and the alarm sounds (`sounds/` and
+`android/core/src/main/res/raw/`), which are AI-generated.
